@@ -1,10 +1,57 @@
 const BASE = '/admin/api';
+const TOKEN_KEY = 'authToken';
+
+function getToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY) || localStorage.getItem('adminApiKey');
+}
 
 function getHeaders(): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const key = localStorage.getItem('adminApiKey');
-  if (key) headers['Authorization'] = `Bearer ${key}`;
+  const token = getToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
   return headers;
+}
+
+export async function login(username: string, password: string): Promise<{ token: string; expiresIn: number }> {
+  const res = await fetch(`${BASE}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: res.statusText }));
+    throw new Error(err.error || `HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  localStorage.setItem(TOKEN_KEY, data.token);
+  localStorage.removeItem('adminApiKey');
+  return data;
+}
+
+export function logout(): void {
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem('adminApiKey');
+}
+
+export function isAuthenticated(): boolean {
+  const token = getToken();
+  if (!token) return false;
+
+  // If it looks like a JWT (has 3 dot-separated parts), check expiration
+  const parts = token.split('.');
+  if (parts.length === 3) {
+    try {
+      const payload = JSON.parse(atob(parts[1].replace(/-/g, '+').replace(/_/g, '/')));
+      if (payload.exp && payload.exp <= Math.floor(Date.now() / 1000)) {
+        logout();
+        return false;
+      }
+    } catch {
+      // If decoding fails, treat as opaque token (legacy API key)
+    }
+  }
+
+  return true;
 }
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
@@ -71,8 +118,8 @@ export function chatStream(
     agentId,
     userId: userId || 'admin',
   });
-  const key = localStorage.getItem('adminApiKey');
-  if (key) params.set('token', key);
+  const token = getToken();
+  if (token) params.set('token', token);
   const url = `${BASE}/chat/stream?${params}`;
 
   const es = new EventSource(url);

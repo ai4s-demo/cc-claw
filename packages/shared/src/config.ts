@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { Logger } from './logger';
+import { SecretProvider, EnvSecretProvider } from './secret-provider';
 
 const log = new Logger('config');
 
@@ -39,6 +40,7 @@ export interface ClawConfig {
   };
 
   adminApiKey: string;
+  jwtSecret: string;
 }
 
 /**
@@ -94,6 +96,7 @@ export function loadConfig(configYamlPath?: string): ClawConfig {
     },
 
     adminApiKey: get('ADMIN_API_KEY', 'admin_api_key'),
+    jwtSecret: get('JWT_SECRET', 'jwt_secret'),
   };
 
   log.info('Configuration loaded', {
@@ -108,6 +111,42 @@ export function loadConfig(configYamlPath?: string): ClawConfig {
     teamsConfigured: !!(config.teams.appId && config.teams.appPassword),
   });
 
+  return config;
+}
+
+/**
+ * Async config loader that uses a SecretProvider for sensitive fields.
+ * Non-sensitive fields still come from env/yaml. Sensitive fields are fetched from the provider.
+ */
+export async function loadConfigAsync(provider?: SecretProvider, configYamlPath?: string): Promise<ClawConfig> {
+  // Start with the sync config for non-sensitive fields
+  const config = loadConfig(configYamlPath);
+
+  const secretProvider = provider ?? new EnvSecretProvider();
+
+  // Fetch sensitive fields from the provider
+  const secretKeys = [
+    'FEISHU_APP_SECRET',
+    'FEISHU_ENCRYPT_KEY',
+    'SLACK_BOT_TOKEN',
+    'SLACK_SIGNING_SECRET',
+    'TEAMS_APP_PASSWORD',
+    'ADMIN_API_KEY',
+    'JWT_SECRET',
+  ];
+
+  const secrets = await secretProvider.getMany(secretKeys);
+
+  // Override sensitive config fields if the provider returned non-empty values
+  if (secrets.FEISHU_APP_SECRET) config.feishu.appSecret = secrets.FEISHU_APP_SECRET;
+  if (secrets.FEISHU_ENCRYPT_KEY) config.feishu.encryptKey = secrets.FEISHU_ENCRYPT_KEY;
+  if (secrets.SLACK_BOT_TOKEN) config.slack.botToken = secrets.SLACK_BOT_TOKEN;
+  if (secrets.SLACK_SIGNING_SECRET) config.slack.signingSecret = secrets.SLACK_SIGNING_SECRET;
+  if (secrets.TEAMS_APP_PASSWORD) config.teams.appPassword = secrets.TEAMS_APP_PASSWORD;
+  if (secrets.ADMIN_API_KEY) config.adminApiKey = secrets.ADMIN_API_KEY;
+  if (secrets.JWT_SECRET) config.jwtSecret = secrets.JWT_SECRET;
+
+  log.info('Configuration loaded with secret provider');
   return config;
 }
 

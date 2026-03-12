@@ -9,9 +9,11 @@
     "dev": "tsc --watch"
   },
   "dependencies": {
-    "@claw/shared": "workspace:*"
+    "@claw/shared": "workspace:*",
+    "ioredis": "^5.10.0"
   },
   "devDependencies": {
+    "@types/ioredis": "^5.0.0",
     "@types/node": "^20.0.0",
     "typescript": "^5.5.0"
   }

@@ -1,13 +1,15 @@
 import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Logger, parseSimpleYaml } from '@claw/shared';
+import { Logger, parseSimpleYaml, generateToken, verifyPassword } from '@claw/shared';
+import { authenticateRequest } from './auth-middleware';
 
 const log = new Logger('admin-api');
 
 export interface AdminApiOptions {
   agentsDir: string;
   adminApiKey?: string;
+  jwtSecret?: string;
   onAgentChanged?: (agentId: string) => void;
 }
 
@@ -409,6 +411,47 @@ export function buildAdminRoutes(opts: AdminApiOptions): Route[] {
     },
   });
 
+  // --- Auth ---
+
+  // POST /admin/api/auth/login
+  routes.push({
+    method: 'POST',
+    pattern: /^\/admin\/api\/auth\/login$/,
+    handler: async (_req, res, body) => {
+      if (!opts.jwtSecret) {
+        sendJson(res, 501, { error: 'JWT authentication is not configured' });
+        return;
+      }
+
+      const payload = body as Record<string, string>;
+      const username = payload.username;
+      const password = payload.password;
+
+      if (!username || !password) {
+        sendJson(res, 400, { error: 'username and password are required' });
+        return;
+      }
+
+      // Validate credentials against env vars
+      const authenticated = validateCredentials(username, password);
+      if (!authenticated) {
+        log.warn('Failed login attempt', { username });
+        sendJson(res, 401, { error: 'Invalid credentials' });
+        return;
+      }
+
+      const expiresInSeconds = 86400; // 24h
+      const token = generateToken(
+        { userId: username, role: 'admin' },
+        opts.jwtSecret,
+        expiresInSeconds,
+      );
+
+      log.info('Login successful', { username });
+      sendJson(res, 200, { token, expiresIn: expiresInSeconds });
+    },
+  });
+
   return routes;
 }
 
@@ -418,6 +461,7 @@ export function buildAdminRoutes(opts: AdminApiOptions): Route[] {
 export function createAdminHandler(
   routes: Route[],
   adminApiKey?: string,
+  jwtSecret?: string,
 ): (req: http.IncomingMessage, res: http.ServerResponse, body: unknown) => Promise<boolean> {
   return async (req, res, body) => {
     const method = req.method || 'GET';
@@ -429,19 +473,35 @@ export function createAdminHandler(
 
     // CORS preflight
     if (method === 'OPTIONS') {
-      setCorsHeaders(res);
+      setCorsHeaders(res, req);
       res.writeHead(204);
       res.end();
       return true;
     }
 
     // CORS headers on all responses
-    setCorsHeaders(res);
+    setCorsHeaders(res, req);
 
-    // Auth check
-    if (adminApiKey) {
-      const authHeader = req.headers.authorization;
-      if (authHeader !== `Bearer ${adminApiKey}`) {
+    // Auth check (skip for login endpoint)
+    const isLoginEndpoint = url === '/admin/api/auth/login' && method === 'POST';
+    if ((adminApiKey || jwtSecret) && !isLoginEndpoint) {
+      try {
+        const auth = authenticateRequest(req, adminApiKey, jwtSecret);
+
+        // RBAC: viewer role can only access GET endpoints
+        if (auth.role === 'viewer' && method !== 'GET') {
+          log.warn('Forbidden: viewer role attempted write', { url, method, userId: auth.userId });
+          sendJson(res, 403, { error: 'Forbidden: insufficient permissions' });
+          return true;
+        }
+
+        // RBAC: operator role can GET + PUT/POST but not DELETE
+        if (auth.role === 'operator' && method === 'DELETE') {
+          log.warn('Forbidden: operator role attempted delete', { url, method, userId: auth.userId });
+          sendJson(res, 403, { error: 'Forbidden: insufficient permissions' });
+          return true;
+        }
+      } catch {
         log.warn('Unauthorized admin API request', { url, method });
         sendJson(res, 401, { error: 'Unauthorized' });
         return true;
@@ -480,8 +540,26 @@ function sendJson(res: http.ServerResponse, status: number, data: unknown): void
   res.end(JSON.stringify(data));
 }
 
-function setCorsHeaders(res: http.ServerResponse): void {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+const CORS_ALLOWED_ORIGINS: string[] | null = (() => {
+  const raw = process.env.CORS_ALLOWED_ORIGINS;
+  if (!raw) {
+    log.warn('CORS_ALLOWED_ORIGINS not set, allowing all origins (not recommended for production)');
+    return null;
+  }
+  return raw.split(',').map(o => o.trim()).filter(Boolean);
+})();
+
+function setCorsHeaders(res: http.ServerResponse, req?: http.IncomingMessage): void {
+  if (CORS_ALLOWED_ORIGINS && req) {
+    const origin = req.headers.origin || '';
+    if (CORS_ALLOWED_ORIGINS.includes(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+    }
+    // If origin not in the allowed list, don't set Access-Control-Allow-Origin at all
+  } else {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 }
@@ -533,6 +611,38 @@ function sanitizeAgentId(id: string): string | null {
     return null;
   }
   return id;
+}
+
+/**
+ * Validate login credentials against environment variables.
+ * Supports two modes:
+ * - Simple: ADMIN_USERNAME + ADMIN_PASSWORD env vars (single user)
+ * - Multi-user: ADMIN_USERS env var (format: "user1:sha256hash,user2:sha256hash")
+ */
+function validateCredentials(username: string, password: string): boolean {
+  // Try multi-user mode first
+  const adminUsers = process.env.ADMIN_USERS;
+  if (adminUsers) {
+    for (const entry of adminUsers.split(',')) {
+      const colonIndex = entry.indexOf(':');
+      if (colonIndex === -1) continue;
+      const user = entry.slice(0, colonIndex).trim();
+      const hash = entry.slice(colonIndex + 1).trim();
+      if (user === username && verifyPassword(password, hash)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Fall back to simple single-user mode
+  const adminUsername = process.env.ADMIN_USERNAME;
+  const adminPassword = process.env.ADMIN_PASSWORD;
+  if (adminUsername && adminPassword) {
+    return username === adminUsername && password === adminPassword;
+  }
+
+  return false;
 }
 
 function copyDirRecursive(src: string, dest: string): void {

@@ -6,6 +6,7 @@ import { ClaudeClient, StreamChunk } from '@claw/runtime';
 import { PlatformAdapter, PlatformMessage } from './adapters/types';
 import { MessageHandler } from './message-handler';
 import { buildAdminRoutes, createAdminHandler } from './admin-api';
+import { authenticateRequest } from './auth-middleware';
 
 const log = new Logger('server');
 
@@ -22,6 +23,7 @@ export interface ServerOptions {
   claudeClient?: ClaudeClient;
   agentNames: string[];
   adminApiKey?: string;
+  jwtSecret?: string;
   agentsDir?: string;
   onAgentChanged?: (agentId: string) => void;
 }
@@ -97,10 +99,11 @@ export function createServer(opts: ServerOptions): http.Server {
     method: 'POST',
     path: '/admin/api/chat',
     handler: async (req, res, body) => {
-      // Simple API key auth
-      if (opts.adminApiKey) {
-        const authHeader = req.headers.authorization;
-        if (authHeader !== `Bearer ${opts.adminApiKey}`) {
+      // Auth check
+      if (opts.adminApiKey || opts.jwtSecret) {
+        try {
+          authenticateRequest(req, opts.adminApiKey, opts.jwtSecret);
+        } catch {
           log.warn('Unauthorized admin API request');
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Unauthorized' }));
@@ -163,14 +166,14 @@ export function createServer(opts: ServerOptions): http.Server {
         return;
       }
 
-      // Parse query params first (needed for auth token fallback)
+      // Parse query params
       const url = new URL(req.url || '/', `http://${req.headers.host}`);
 
-      // Auth check (support both header and query param since EventSource can't set headers)
-      if (opts.adminApiKey) {
-        const authHeader = req.headers.authorization;
-        const tokenParam = url.searchParams.get('token');
-        if (authHeader !== `Bearer ${opts.adminApiKey}` && tokenParam !== opts.adminApiKey) {
+      // Auth check (authenticateRequest supports both header and ?token= query param)
+      if (opts.adminApiKey || opts.jwtSecret) {
+        try {
+          authenticateRequest(req, opts.adminApiKey, opts.jwtSecret);
+        } catch {
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Unauthorized' }));
           return;
@@ -189,11 +192,13 @@ export function createServer(opts: ServerOptions): http.Server {
       log.info('SSE stream request', { agentId, userId, messageLength: message.length });
 
       // Set up SSE headers
+      const corsOrigin = getCorsOrigin(req);
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
-        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Origin': corsOrigin,
+        ...(corsOrigin !== '*' ? { 'Vary': 'Origin' } : {}),
       });
 
       const sendSSE = (event: string, data: unknown) => {
@@ -263,10 +268,11 @@ export function createServer(opts: ServerOptions): http.Server {
     ? buildAdminRoutes({
         agentsDir: opts.agentsDir,
         adminApiKey: opts.adminApiKey,
+        jwtSecret: opts.jwtSecret,
         onAgentChanged: opts.onAgentChanged,
       })
     : [];
-  const adminHandler = createAdminHandler(adminRoutes, opts.adminApiKey);
+  const adminHandler = createAdminHandler(adminRoutes, opts.adminApiKey, opts.jwtSecret);
 
   const server = http.createServer(async (req, res) => {
     const startMs = Date.now();
@@ -424,6 +430,19 @@ function serveAdminStatic(url: string, res: http.ServerResponse): boolean {
   res.writeHead(200, { 'Content-Type': contentType });
   res.end(content);
   return true;
+}
+
+const CORS_ALLOWED_ORIGINS: string[] | null = (() => {
+  const raw = process.env.CORS_ALLOWED_ORIGINS;
+  if (!raw) return null;
+  return raw.split(',').map(o => o.trim()).filter(Boolean);
+})();
+
+function getCorsOrigin(req: http.IncomingMessage): string {
+  if (!CORS_ALLOWED_ORIGINS) return '*';
+  const origin = req.headers.origin || '';
+  if (CORS_ALLOWED_ORIGINS.includes(origin)) return origin;
+  return '';
 }
 
 export function startServer(server: http.Server, port: number, opts: ServerOptions): void {

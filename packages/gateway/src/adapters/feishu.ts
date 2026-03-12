@@ -1,5 +1,6 @@
 import * as http from 'http';
 import * as https from 'https';
+import * as crypto from 'crypto';
 import { PlatformAdapter, PlatformMessage, Logger } from '@claw/shared';
 
 const log = new Logger('feishu');
@@ -19,6 +20,7 @@ export class FeishuAdapter implements PlatformAdapter {
   private readonly appId: string;
   private readonly appSecret: string;
   private readonly verificationToken: string;
+  private readonly encryptKey: string;
   private readonly defaultAgentId: string;
   private tenantAccessToken = '';
   private tokenExpiresAt = 0;
@@ -27,11 +29,13 @@ export class FeishuAdapter implements PlatformAdapter {
     this.appId = options.appId;
     this.appSecret = options.appSecret;
     this.verificationToken = options.verificationToken || '';
+    this.encryptKey = options.encryptKey || '';
     this.defaultAgentId = options.defaultAgentId;
     log.info('Feishu adapter initialized', {
       appId: this.appId,
       defaultAgentId: this.defaultAgentId,
       hasVerificationToken: !!this.verificationToken,
+      hasEncryptKey: !!this.encryptKey,
     });
   }
 
@@ -40,7 +44,21 @@ export class FeishuAdapter implements PlatformAdapter {
     res: http.ServerResponse,
     body: unknown,
   ): Promise<PlatformMessage | null> {
-    const payload = body as Record<string, unknown>;
+    let payload = body as Record<string, unknown>;
+
+    // Decrypt body if encrypt_key is configured and body contains "encrypt" field
+    if (this.encryptKey && typeof payload.encrypt === 'string') {
+      try {
+        const decrypted = this.decryptBody(payload.encrypt);
+        payload = JSON.parse(decrypted);
+        log.debug('Webhook body decrypted successfully');
+      } catch (err) {
+        log.error('Failed to decrypt webhook body', { error: String(err) });
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Decryption failed' }));
+        return null;
+      }
+    }
 
     // URL verification challenge
     if (payload.type === 'url_verification') {
@@ -269,6 +287,22 @@ export class FeishuAdapter implements PlatformAdapter {
     // Subsequent updates: PATCH existing message
     await this.patchFeishuMessage(messageId, text);
     return messageId;
+  }
+
+  private decryptBody(encrypted: string): string {
+    // Feishu encrypt_key decryption:
+    // 1. Derive key: SHA256(encryptKey)
+    // 2. Base64 decode the encrypted string
+    // 3. First 16 bytes = IV, rest = ciphertext
+    // 4. AES-256-CBC decrypt
+    const key = crypto.createHash('sha256').update(this.encryptKey).digest();
+    const buf = Buffer.from(encrypted, 'base64');
+    const iv = buf.subarray(0, 16);
+    const ciphertext = buf.subarray(16);
+    const decipher = crypto.createDecipheriv('aes-256-cbc', key, iv);
+    let decrypted = decipher.update(ciphertext, undefined, 'utf-8');
+    decrypted += decipher.final('utf-8');
+    return decrypted;
   }
 
   private async sendFeishuReplyAndGetId(replyToMessageId: string, text: string): Promise<string> {

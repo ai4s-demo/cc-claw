@@ -1,5 +1,5 @@
 import { PlatformAdapter, PlatformMessage, Logger, AuditEntry, CircuitBreakerState } from '@claw/shared';
-import { ClaudeClient, QueryOptions, StreamChunk, SessionManager } from '@claw/runtime';
+import { ClaudeClient, QueryOptions, StreamChunk, SessionManager, TokenTracker, sanitizeUserInput, filterOutput } from '@claw/runtime';
 import { MessageRouter } from './router';
 import { RateLimiter } from './rate-limiter';
 
@@ -18,6 +18,7 @@ export class MessageHandler {
   private readonly sessionManager: SessionManager;
   private readonly circuitBreakers = new Map<string, CircuitBreakerState>();
   private readonly enableStreaming: boolean;
+  private readonly tokenTracker?: TokenTracker;
 
   constructor(
     claudeClient: ClaudeClient,
@@ -25,12 +26,14 @@ export class MessageHandler {
     sessionManager: SessionManager,
     rateLimiter?: RateLimiter,
     enableStreaming = false,
+    tokenTracker?: TokenTracker,
   ) {
     this.claudeClient = claudeClient;
     this.router = router;
     this.sessionManager = sessionManager;
     this.rateLimiter = rateLimiter || new RateLimiter();
     this.enableStreaming = enableStreaming;
+    this.tokenTracker = tokenTracker;
     log.info('MessageHandler initialized', { streaming: enableStreaming });
   }
 
@@ -55,7 +58,7 @@ export class MessageHandler {
 
     if (cmd.type === 'new') {
       const agentId = this.router.route(msg);
-      this.sessionManager.expire(msg.platform, msg.userId, agentId);
+      await this.sessionManager.expire(msg.platform, msg.userId, agentId);
       this.router.clearUserAgent(msg.platform, msg.userId);
       await adapter.sendReply(msg, '🔄 New conversation started.').catch(() => {});
       log.info('Session reset by user', { userId: msg.userId, agentId });
@@ -102,6 +105,23 @@ export class MessageHandler {
       await adapter.sendReply(
         msg,
         'This agent is currently busy handling other requests. Please try again in a moment.',
+      ).catch(() => {});
+      return;
+    }
+
+    // Input sanitization
+    const sanitized = sanitizeUserInput(msg.text);
+    msg.text = sanitized.clean;
+    if (sanitized.warnings.length > 0) {
+      log.warn('Input sanitization triggered', { userId: msg.userId, agentId, warnings: sanitized.warnings });
+    }
+
+    // Token budget check
+    if (this.tokenTracker?.isBudgetExceeded(agentId)) {
+      log.warn('Token budget exceeded', { agentId, userId: msg.userId });
+      await adapter.sendReply(
+        msg,
+        'This agent has reached its daily usage limit. Please try again tomorrow or contact an administrator.',
       ).catch(() => {});
       return;
     }
@@ -163,6 +183,10 @@ export class MessageHandler {
       // Emit audit log
       const audit = this.claudeClient.buildAuditEntry(queryOpts, result, true);
       this.emitAudit(audit);
+
+      // Filter output before sending
+      const agentWorkDir = this.claudeClient.getAgentWorkDir(agentId);
+      result.text = filterOutput(result.text, agentWorkDir);
 
       if (!result.text) {
         await adapter.sendReply(msg, 'Query completed but returned no results.').catch(() => {});
@@ -264,15 +288,19 @@ export class MessageHandler {
         if (chunk.type === 'done') {
           this.recordSuccess(agentId);
 
+          // Filter output before sending
+          const agentWorkDir = this.claudeClient.getAgentWorkDir(agentId);
+          const finalText = filterOutput(fullText || chunk.content, agentWorkDir);
+
           // Final update without cursor
           if (adapter.updateReply && messageId) {
             try {
-              await adapter.updateReply(msg, fullText || chunk.content, messageId);
+              await adapter.updateReply(msg, finalText, messageId);
             } catch (e) {
               log.warn('Failed to send final streaming update', { error: String(e) });
             }
-          } else if (fullText || chunk.content) {
-            await adapter.sendReply(msg, fullText || chunk.content).catch(() => {});
+          } else if (finalText) {
+            await adapter.sendReply(msg, finalText).catch(() => {});
           }
 
           const durationMs = Date.now() - startMs;

@@ -1,6 +1,6 @@
 import 'dotenv/config';
-import { Logger, loadConfig } from '@claw/shared';
-import { loadAgents, reloadAgent, ClaudeClient, SessionManager } from '@claw/runtime';
+import { Logger, loadConfig, loadConfigAsync, AwsSecretsManagerProvider } from '@claw/shared';
+import { loadAgents, reloadAgent, ClaudeClient, SessionManager, RedisSessionStore, InMemorySessionStore } from '@claw/runtime';
 import { FeishuAdapter } from './adapters/feishu';
 import { SlackAdapter } from './adapters/slack';
 import { TeamsAdapter } from './adapters/teams';
@@ -16,8 +16,11 @@ const log = new Logger('main');
 async function main(): Promise<void> {
   log.info('ClaudeClaw starting up');
 
-  // Load configuration
-  const config = loadConfig();
+  // Load configuration (use AWS Secrets Manager if AWS_SECRET_NAME is set)
+  const awsSecretName = process.env.AWS_SECRET_NAME;
+  const config = awsSecretName
+    ? await loadConfigAsync(new AwsSecretsManagerProvider({ secretName: awsSecretName }))
+    : loadConfig();
 
   // Load agents
   const agentsDir = path.resolve(process.cwd(), 'agents');
@@ -32,8 +35,11 @@ async function main(): Promise<void> {
 
   log.info('Agents loaded', { agents: agentNames, defaultAgentId });
 
-  // Initialize runtime
-  const sessions = new SessionManager();
+  // Initialize runtime with optional Redis session store
+  const sessionStore = process.env.REDIS_URL
+    ? new RedisSessionStore({ url: process.env.REDIS_URL })
+    : new InMemorySessionStore();
+  const sessions = new SessionManager(undefined, sessionStore);
   const claudeClient = new ClaudeClient(agents, sessions);
 
   // Initialize adapters
@@ -100,6 +106,7 @@ async function main(): Promise<void> {
     agentNames,
     claudeClient,
     adminApiKey: config.adminApiKey || undefined,
+    jwtSecret: config.jwtSecret || undefined,
     agentsDir,
     onAgentChanged,
   };

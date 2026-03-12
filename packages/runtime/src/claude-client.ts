@@ -85,7 +85,7 @@ export class ClaudeClient {
     this.toolTemplateManager.deployTools(agentDir, agentConfig.workDir);
 
     // Check for existing session
-    const existingSessionId = this.sessions.get(platform, userId, agentId);
+    const existingSessionId = await this.sessions.get(platform, userId, agentId);
 
     const args = this.buildArgs(agentConfig, userMessage, existingSessionId);
 
@@ -101,9 +101,9 @@ export class ClaudeClient {
 
     // Store session
     if (sessionId) {
-      this.sessions.set(platform, userId, agentId, sessionId);
+      await this.sessions.set(platform, userId, agentId, sessionId);
     } else {
-      this.sessions.touch(platform, userId, agentId);
+      await this.sessions.touch(platform, userId, agentId);
     }
 
     const durationMs = Date.now() - startMs;
@@ -143,7 +143,7 @@ export class ClaudeClient {
     }
     this.toolTemplateManager.deployTools(agentDir, agentConfig.workDir);
 
-    const existingSessionId = this.sessions.get(platform, userId, agentId);
+    const existingSessionId = await this.sessions.get(platform, userId, agentId);
     const args = this.buildStreamArgs(agentConfig, userMessage, existingSessionId);
 
     log.info('Spawning claude CLI (stream)', { agentId, resuming: !!existingSessionId });
@@ -167,6 +167,11 @@ export class ClaudeClient {
       error,
       sessionId: result.sessionId ?? undefined,
     };
+  }
+
+  getAgentWorkDir(agentId: string): string {
+    const config = this.agents.get(agentId);
+    return config?.workDir || '';
   }
 
   private resolveAgentDir(config: AgentConfig): string {
@@ -305,9 +310,9 @@ export class ClaudeClient {
               }
               // Store session
               if (sessionId) {
-                this.sessions.set(platform, userId, agentId, sessionId);
+                await this.sessions.set(platform, userId, agentId, sessionId);
               } else {
-                this.sessions.touch(platform, userId, agentId);
+                await this.sessions.touch(platform, userId, agentId);
               }
               yield { type: 'done', content: fullText, sessionId, turn, durationMs };
               log.info('Stream query completed', {
@@ -336,9 +341,9 @@ export class ClaudeClient {
               yield { type: 'text', content: fullText, turn };
             }
             if (sessionId) {
-              this.sessions.set(platform, userId, agentId, sessionId);
+              await this.sessions.set(platform, userId, agentId, sessionId);
             } else {
-              this.sessions.touch(platform, userId, agentId);
+              await this.sessions.touch(platform, userId, agentId);
             }
             yield { type: 'done', content: fullText, sessionId, turn, durationMs };
             log.info('Stream query completed (from buffer)', {
