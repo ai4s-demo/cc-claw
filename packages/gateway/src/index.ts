@@ -1,0 +1,136 @@
+import 'dotenv/config';
+import { Logger, loadConfig } from '@claw/shared';
+import { loadAgents, reloadAgent, ClaudeClient, SessionManager } from '@claw/runtime';
+import { FeishuAdapter } from './adapters/feishu';
+import { SlackAdapter } from './adapters/slack';
+import { TeamsAdapter } from './adapters/teams';
+import { MessageRouter } from './router';
+import { MessageHandler } from './message-handler';
+import { RateLimiter } from './rate-limiter';
+import { createServer, startServer } from './server';
+import { PlatformAdapter } from './adapters/types';
+import * as path from 'path';
+
+const log = new Logger('main');
+
+async function main(): Promise<void> {
+  log.info('ClaudeClaw starting up');
+
+  // Load configuration
+  const config = loadConfig();
+
+  // Load agents
+  const agentsDir = path.resolve(process.cwd(), 'agents');
+  const agents = loadAgents(agentsDir);
+
+  if (agents.size === 0) {
+    log.warn('No agents found, server will start but cannot process messages', { agentsDir });
+  }
+
+  const agentNames = Array.from(agents.keys());
+  const defaultAgentId = agentNames[0] || 'default';
+
+  log.info('Agents loaded', { agents: agentNames, defaultAgentId });
+
+  // Initialize runtime
+  const sessions = new SessionManager();
+  const claudeClient = new ClaudeClient(agents, sessions);
+
+  // Initialize adapters
+  const adapters = new Map<string, PlatformAdapter>();
+
+  if (config.feishu.appId && config.feishu.appSecret) {
+    const feishu = new FeishuAdapter({
+      appId: config.feishu.appId,
+      appSecret: config.feishu.appSecret,
+      verificationToken: config.feishu.verificationToken,
+      encryptKey: config.feishu.encryptKey,
+      defaultAgentId,
+    });
+    adapters.set('feishu', feishu);
+    log.info('Feishu adapter enabled');
+  } else {
+    log.warn('Feishu adapter not configured (missing FEISHU_APP_ID / FEISHU_APP_SECRET)');
+  }
+
+  if (config.slack.botToken && config.slack.signingSecret) {
+    const slack = new SlackAdapter({
+      botToken: config.slack.botToken,
+      signingSecret: config.slack.signingSecret,
+      allowedChannels: config.slack.allowedChannels
+        ? config.slack.allowedChannels.split(',').map(c => c.trim()).filter(Boolean)
+        : undefined,
+      defaultAgentId,
+    });
+    adapters.set('slack', slack);
+    log.info('Slack adapter enabled');
+  } else {
+    log.warn('Slack adapter not configured (missing SLACK_BOT_TOKEN / SLACK_SIGNING_SECRET)');
+  }
+
+  if (config.teams.appId && config.teams.appPassword) {
+    const teams = new TeamsAdapter({
+      appId: config.teams.appId,
+      appPassword: config.teams.appPassword,
+      defaultAgentId,
+    });
+    adapters.set('teams', teams);
+    log.info('Teams adapter enabled');
+  } else {
+    log.warn('Teams adapter not configured (missing TEAMS_APP_ID / TEAMS_APP_PASSWORD)');
+  }
+
+  // Initialize rate limiter and message handler
+  const rateLimiter = new RateLimiter();
+  const router = new MessageRouter(defaultAgentId, agentNames);
+  const enableStreaming = process.env.CLAW_STREAMING === '1';
+  const messageHandler = new MessageHandler(claudeClient, router, sessions, rateLimiter, enableStreaming);
+
+  // Agent reload callback for admin API
+  const onAgentChanged = (agentId: string) => {
+    log.info('Agent changed, reloading', { agentId });
+    reloadAgent(agentsDir, agentId, agents);
+  };
+
+  // Create and start server
+  const serverOpts = {
+    port: config.port,
+    adapters,
+    messageHandler,
+    agentNames,
+    claudeClient,
+    adminApiKey: config.adminApiKey || undefined,
+    agentsDir,
+    onAgentChanged,
+  };
+
+  const server = createServer(serverOpts);
+  startServer(server, config.port, serverOpts);
+
+  // Graceful shutdown
+  const SHUTDOWN_TIMEOUT_MS = 30_000;
+
+  const shutdown = (signal: string) => {
+    log.info('Shutdown signal received', { signal });
+
+    // Stop accepting new connections
+    server.close(() => {
+      log.info('HTTP server closed, all connections drained');
+      process.exit(0);
+    });
+
+    // Force exit after timeout
+    setTimeout(() => {
+      log.warn('Graceful shutdown timed out, forcing exit', { timeoutMs: SHUTDOWN_TIMEOUT_MS });
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS).unref();
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+main().catch((err) => {
+  log.error('Fatal startup error', { error: String(err), stack: (err as Error).stack });
+  process.exit(1);
+});

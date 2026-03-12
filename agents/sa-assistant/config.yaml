@@ -1,0 +1,6 @@
+name: sa-assistant
+model: sonnet
+allowed_tools: "Bash(git*:deny),Read,Glob,Grep"
+timeout_ms: "180000"
+max_turns: "15"
+skip_permissions: "true"

@@ -1,0 +1,10 @@
+services:
+  claw:
+    build: .
+    ports:
+      - "3978:3978"
+    env_file:
+      - .env
+    volumes:
+      - ./agents:/app/agents
+    restart: unless-stopped

@@ -1,0 +1,7 @@
+# Agent configuration for ops-assistant
+name: ops-assistant
+model: us.anthropic.claude-sonnet-4-6-v1
+allowed_tools: "Bash(git*:deny),Read,Glob,Grep"
+timeout_ms: "300000"
+max_turns: "20"
+skip_permissions: "true"

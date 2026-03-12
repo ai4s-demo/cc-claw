@@ -1,0 +1,12 @@
+name: aws-pricing
+type: rest-api
+config:
+  baseUrl: https://pricing.us-east-1.amazonaws.com
+  auth:
+    type: none
+  endpoints:
+    - name: get_products
+      method: GET
+      path: /products
+      params: [ServiceCode, region]
+      description: Get AWS service pricing for a specific service

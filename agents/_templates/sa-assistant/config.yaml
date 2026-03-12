@@ -1,0 +1,7 @@
+# Agent configuration for sa-assistant
+name: sa-assistant
+model: us.anthropic.claude-sonnet-4-6-v1
+allowed_tools: "Bash(git*:deny),Read,Glob,Grep"
+timeout_ms: "180000"
+max_turns: "15"
+skip_permissions: "true"

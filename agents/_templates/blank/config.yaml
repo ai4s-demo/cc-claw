@@ -1,0 +1,6 @@
+# Agent configuration - blank template
+name: blank
+model: us.anthropic.claude-sonnet-4-6-v1
+allowed_tools: "Read,Glob,Grep"
+timeout_ms: "180000"
+max_turns: "10"

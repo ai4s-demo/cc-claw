@@ -1,0 +1,5 @@
+name: test-agent
+model: us.anthropic.claude-sonnet-4-6-v1
+allowed_tools: Read,Grep,Glob
+timeout_ms: 60000
+max_turns: 10

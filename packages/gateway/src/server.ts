@@ -1,0 +1,443 @@
+import * as http from 'http';
+import * as fs from 'fs';
+import * as path from 'path';
+import { Logger } from '@claw/shared';
+import { ClaudeClient, StreamChunk } from '@claw/runtime';
+import { PlatformAdapter, PlatformMessage } from './adapters/types';
+import { MessageHandler } from './message-handler';
+import { buildAdminRoutes, createAdminHandler } from './admin-api';
+
+const log = new Logger('server');
+
+interface Route {
+  method: string;
+  path: string;
+  handler: (req: http.IncomingMessage, res: http.ServerResponse, body: unknown) => Promise<void>;
+}
+
+export interface ServerOptions {
+  port: number;
+  adapters: Map<string, PlatformAdapter>;
+  messageHandler: MessageHandler;
+  claudeClient?: ClaudeClient;
+  agentNames: string[];
+  adminApiKey?: string;
+  agentsDir?: string;
+  onAgentChanged?: (agentId: string) => void;
+}
+
+export function createServer(opts: ServerOptions): http.Server {
+  const routes: Route[] = [];
+
+  const startedAt = Date.now();
+
+  // GET /health (simple, for ALB)
+  routes.push({
+    method: 'GET',
+    path: '/health',
+    handler: async (req, res) => {
+      // If request is exactly /health/detailed, return detailed info
+      if (req.url === '/health/detailed') {
+        const memUsage = process.memoryUsage();
+        const body = {
+          status: 'ok',
+          uptime: Math.round((Date.now() - startedAt) / 1000),
+          agents: opts.agentNames,
+          channels: Array.from(opts.adapters.keys()),
+          memory: {
+            rss: Math.round(memUsage.rss / 1024 / 1024),
+            heapUsed: Math.round(memUsage.heapUsed / 1024 / 1024),
+            heapTotal: Math.round(memUsage.heapTotal / 1024 / 1024),
+          },
+          nodeVersion: process.version,
+          timestamp: new Date().toISOString(),
+        };
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(body));
+        return;
+      }
+
+      // Simple health for ALB
+      const body = {
+        status: 'ok',
+        agents: opts.agentNames,
+        channels: Array.from(opts.adapters.keys()),
+        timestamp: new Date().toISOString(),
+      };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    },
+  });
+
+  // POST /api/messages/:platform -> webhook handler
+  // Track which platforms need raw HTTP (e.g. Teams/Bot Framework)
+  const rawHttpPlatforms = new Set<string>();
+  for (const [platform, adapter] of opts.adapters) {
+    if ((adapter as any).requiresRawHttp) {
+      rawHttpPlatforms.add(platform);
+    }
+    routes.push({
+      method: 'POST',
+      path: `/api/messages/${platform}`,
+      handler: async (req, res, body) => {
+        log.info('Webhook received', { platform, url: req.url });
+        const msg = await adapter.handleWebhook(req, res, body);
+        if (msg) {
+          // Process asynchronously so we don't block the webhook response
+          opts.messageHandler.handleMessage(adapter, msg).catch((err) => {
+            log.error('Message handling failed', { platform, error: String(err) });
+          });
+        }
+      },
+    });
+  }
+
+  // POST /admin/api/chat -> direct chat (testing)
+  routes.push({
+    method: 'POST',
+    path: '/admin/api/chat',
+    handler: async (req, res, body) => {
+      // Simple API key auth
+      if (opts.adminApiKey) {
+        const authHeader = req.headers.authorization;
+        if (authHeader !== `Bearer ${opts.adminApiKey}`) {
+          log.warn('Unauthorized admin API request');
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+      }
+
+      const payload = body as Record<string, string>;
+      const agentId = payload.agentId || opts.agentNames[0];
+      const text = payload.message || '';
+      const userId = payload.userId || 'admin';
+
+      if (!text) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'message is required' }));
+        return;
+      }
+
+      log.info('Admin chat request', { agentId, userId, textLength: text.length });
+
+      const msg: PlatformMessage = {
+        text,
+        userId,
+        userName: userId,
+        conversationId: `admin:${userId}`,
+        platform: 'admin',
+        agentId,
+        replyContext: null,
+      };
+
+      try {
+        let capturedReply = '';
+        const captureAdapter: PlatformAdapter = {
+          platform: 'admin',
+          handleWebhook: async () => null,
+          sendTyping: async () => {},
+          sendReply: async (_msg, replyText) => { capturedReply = replyText; },
+        };
+
+        await opts.messageHandler.handleMessage(captureAdapter, msg);
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ agentId, response: capturedReply }));
+      } catch (error) {
+        log.error('Admin chat error', { error: String(error) });
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: String(error) }));
+      }
+    },
+  });
+
+  // GET /admin/api/chat/stream -> SSE streaming chat
+  routes.push({
+    method: 'GET',
+    path: '/admin/api/chat/stream',
+    handler: async (req, res) => {
+      if (!opts.claudeClient) {
+        res.writeHead(501, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Streaming not available' }));
+        return;
+      }
+
+      // Parse query params first (needed for auth token fallback)
+      const url = new URL(req.url || '/', `http://${req.headers.host}`);
+
+      // Auth check (support both header and query param since EventSource can't set headers)
+      if (opts.adminApiKey) {
+        const authHeader = req.headers.authorization;
+        const tokenParam = url.searchParams.get('token');
+        if (authHeader !== `Bearer ${opts.adminApiKey}` && tokenParam !== opts.adminApiKey) {
+          res.writeHead(401, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Unauthorized' }));
+          return;
+        }
+      }
+      const message = url.searchParams.get('message') || '';
+      const agentId = url.searchParams.get('agentId') || opts.agentNames[0];
+      const userId = url.searchParams.get('userId') || 'admin';
+
+      if (!message) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'message query parameter is required' }));
+        return;
+      }
+
+      log.info('SSE stream request', { agentId, userId, messageLength: message.length });
+
+      // Set up SSE headers
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        'Access-Control-Allow-Origin': '*',
+      });
+
+      const sendSSE = (event: string, data: unknown) => {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      let aborted = false;
+      req.on('close', () => { aborted = true; });
+
+      try {
+        const stream = opts.claudeClient.queryStream({
+          userMessage: message,
+          platform: 'admin',
+          userId,
+          userName: userId,
+          agentId,
+        });
+
+        for await (const chunk of stream) {
+          if (aborted) break;
+
+          switch (chunk.type) {
+            case 'init':
+              sendSSE('init', { sessionId: chunk.sessionId });
+              break;
+            case 'thinking':
+              sendSSE('thinking', { preview: chunk.content, turn: chunk.turn });
+              break;
+            case 'text':
+              sendSSE('text', { text: chunk.content, turn: chunk.turn });
+              break;
+            case 'tool_use':
+              sendSSE('tool_use', {
+                tool: chunk.toolName,
+                input: chunk.toolInput,
+                turn: chunk.turn,
+              });
+              break;
+            case 'done':
+              sendSSE('done', {
+                sessionId: chunk.sessionId,
+                fullText: chunk.content,
+                turns: chunk.turn,
+                durationMs: chunk.durationMs,
+              });
+              break;
+            case 'error':
+              sendSSE('error', { message: chunk.content });
+              break;
+          }
+        }
+      } catch (error) {
+        log.error('SSE stream error', { error: String(error) });
+        if (!aborted) {
+          sendSSE('error', { message: String(error) });
+        }
+      } finally {
+        if (!aborted) {
+          res.end();
+        }
+      }
+    },
+  });
+
+  // Build admin API handler
+  const adminRoutes = opts.agentsDir
+    ? buildAdminRoutes({
+        agentsDir: opts.agentsDir,
+        adminApiKey: opts.adminApiKey,
+        onAgentChanged: opts.onAgentChanged,
+      })
+    : [];
+  const adminHandler = createAdminHandler(adminRoutes, opts.adminApiKey);
+
+  const server = http.createServer(async (req, res) => {
+    const startMs = Date.now();
+    const method = req.method || 'GET';
+    const url = req.url || '/';
+
+    log.debug('Request received', { method, url });
+
+    // For platforms that need raw HTTP (e.g. Teams/Bot Framework),
+    // skip body parsing and let the adapter handle it directly.
+    const matchedPlatform = url.match(/^\/api\/messages\/(\w+)/)?.[1];
+    const skipBodyParse = matchedPlatform && rawHttpPlatforms.has(matchedPlatform);
+
+    // Parse body for POST/PUT/DELETE (unless raw HTTP is needed)
+    let body: unknown = {};
+    if ((method === 'POST' || method === 'PUT' || method === 'DELETE') && !skipBodyParse) {
+      try {
+        const result = await readBody(req);
+        body = result.parsed;
+        // Store raw body on request for signature verification (e.g. Slack HMAC)
+        (req as unknown as Record<string, unknown>).rawBody = result.raw;
+      } catch (err) {
+        log.warn('Failed to read request body', { error: String(err), url });
+        res.writeHead(413, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Request body too large' }));
+        return;
+      }
+    }
+
+    // Try admin API routes first
+    if (url.startsWith('/admin/api/') || (method === 'OPTIONS' && url.startsWith('/admin/'))) {
+      try {
+        const handled = await adminHandler(req, res, body);
+        if (handled) {
+          const durationMs = Date.now() - startMs;
+          log.info('Request completed', { method, url, statusCode: res.statusCode, durationMs });
+          return;
+        }
+      } catch (err) {
+        log.error('Admin handler error', { method, url, error: String(err) });
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Internal server error' }));
+        }
+        return;
+      }
+    }
+
+    // Serve admin UI static files
+    if (method === 'GET' && url.startsWith('/admin') && !url.startsWith('/admin/api/')) {
+      const handled = serveAdminStatic(url, res);
+      if (handled) {
+        const durationMs = Date.now() - startMs;
+        log.debug('Static file served', { url, durationMs });
+        return;
+      }
+    }
+
+    // Match route
+    const route = routes.find(r => r.method === method && url.startsWith(r.path));
+
+    if (route) {
+      try {
+        await route.handler(req, res, body);
+      } catch (err) {
+        log.error('Route handler error', { method, url, error: String(err) });
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Internal server error' }));
+        }
+      }
+    } else {
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    }
+
+    const durationMs = Date.now() - startMs;
+    log.info('Request completed', { method, url, statusCode: res.statusCode, durationMs });
+  });
+
+  return server;
+}
+
+const MAX_BODY_SIZE = 1024 * 1024; // 1 MB
+
+function readBody(req: http.IncomingMessage): Promise<{ parsed: unknown; raw: string }> {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    let size = 0;
+    req.on('data', (chunk: Buffer | string) => {
+      size += typeof chunk === 'string' ? chunk.length : chunk.byteLength;
+      if (size > MAX_BODY_SIZE) {
+        req.destroy();
+        reject(new Error('Request body too large'));
+        return;
+      }
+      data += chunk;
+    });
+    req.on('end', () => {
+      try {
+        resolve({ parsed: JSON.parse(data), raw: data });
+      } catch {
+        log.warn('Failed to parse request body as JSON', { size: data.length });
+        resolve({ parsed: {}, raw: data });
+      }
+    });
+    req.on('error', (err) => {
+      reject(err);
+    });
+  });
+}
+
+const MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html',
+  '.js': 'application/javascript',
+  '.css': 'text/css',
+  '.json': 'application/json',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+function serveAdminStatic(url: string, res: http.ServerResponse): boolean {
+  // Try to find admin dist directory (adjacent package)
+  const adminDist = path.resolve(__dirname, '../../admin/dist');
+  if (!fs.existsSync(adminDist)) return false;
+
+  // Strip /admin prefix
+  let filePath = url.replace(/^\/admin/, '') || '/index.html';
+  if (filePath === '/' || filePath === '') filePath = '/index.html';
+
+  let fullPath = path.resolve(adminDist, filePath.replace(/^\//, ''));
+
+  // Prevent path traversal: ensure resolved path is within adminDist
+  if (!fullPath.startsWith(adminDist + path.sep) && fullPath !== adminDist) {
+    return false;
+  }
+
+  // SPA fallback: if file doesn't exist and no extension, serve index.html
+  if (!fs.existsSync(fullPath)) {
+    const ext = path.extname(filePath);
+    if (!ext) {
+      fullPath = path.join(adminDist, 'index.html');
+    } else {
+      return false;
+    }
+  }
+
+  if (!fs.existsSync(fullPath)) return false;
+
+  const ext = path.extname(fullPath);
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+
+  const content = fs.readFileSync(fullPath);
+  res.writeHead(200, { 'Content-Type': contentType });
+  res.end(content);
+  return true;
+}
+
+export function startServer(server: http.Server, port: number, opts: ServerOptions): void {
+  server.listen(port, () => {
+    log.info('Server started', { port });
+    log.info('Endpoints available:', {
+      health: `GET  http://localhost:${port}/health`,
+      adminChat: `POST http://localhost:${port}/admin/api/chat`,
+      adminStream: `GET  http://localhost:${port}/admin/api/chat/stream?message=...&agentId=...`,
+      webhooks: Array.from(opts.adapters.keys()).map(p => `POST http://localhost:${port}/api/messages/${p}`),
+    });
+    log.info('Startup summary', {
+      agents: opts.agentNames,
+      adapters: Array.from(opts.adapters.keys()),
+    });
+  });
+}

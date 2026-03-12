@@ -1,0 +1,11 @@
+name: well-architected-review
+type: shell-script
+config:
+  scripts:
+    - name: list_workloads
+      command: aws wellarchitected list-workloads --output json
+      description: List all Well-Architected workloads
+    - name: get_workload
+      command: aws wellarchitected get-workload --workload-id
+      args: [workload_id]
+      description: Get details of a specific workload
