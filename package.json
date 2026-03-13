@@ -8,13 +8,16 @@
     "build": "pnpm -r build",
     "start": "pnpm --filter @claw/gateway start",
     "test": "jest --config jest.config.ts",
-    "lint": "pnpm -r lint"
+    "lint": "eslint packages/shared/src packages/runtime/src packages/gateway/src"
   },
   "engines": {
     "node": ">=20.0.0"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.57.0",
+    "@typescript-eslint/parser": "^8.57.0",
+    "eslint": "^10.0.3",
     "jest": "^30.3.0",
     "ts-jest": "^29.4.6"
   }
