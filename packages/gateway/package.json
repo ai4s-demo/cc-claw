@@ -10,14 +10,17 @@
     "start": "node dist/index.js"
   },
   "dependencies": {
-    "@claw/shared": "workspace:*",
     "@claw/runtime": "workspace:*",
+    "@claw/shared": "workspace:*",
+    "@larksuiteoapi/node-sdk": "^1.59.0",
     "botbuilder": "^4.23.1",
     "botframework-connector": "^4.23.1",
-    "dotenv": "^16.4.0"
+    "dotenv": "^16.4.0",
+    "ws": "^8.19.0"
   },
   "devDependencies": {
     "@types/node": "^20.0.0",
+    "@types/ws": "^8.18.1",
     "typescript": "^5.5.0"
   }
 }

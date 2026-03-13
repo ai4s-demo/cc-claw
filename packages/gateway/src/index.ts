@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { Logger, loadConfig, loadConfigAsync, AwsSecretsManagerProvider } from '@claw/shared';
 import { loadAgents, reloadAgent, ClaudeClient, SessionManager, RedisSessionStore, InMemorySessionStore } from '@claw/runtime';
 import { FeishuAdapter } from './adapters/feishu';
+import { FeishuWsAdapter } from './adapters/feishu-ws';
 import { SlackAdapter } from './adapters/slack';
 import { TeamsAdapter } from './adapters/teams';
 import { MessageRouter } from './router';
@@ -124,6 +125,24 @@ async function main(): Promise<void> {
 
   const server = createServer(serverOpts);
   startServer(server, config.port, serverOpts);
+
+  // Start WebSocket adapters if configured
+  const feishuMode = process.env.FEISHU_MODE || 'webhook';
+  if (feishuMode === 'ws' && config.feishu.appId && config.feishu.appSecret) {
+    const feishuAdapter = adapters.get('feishu') as FeishuAdapter;
+    if (feishuAdapter) {
+      log.info('Starting Feishu WebSocket adapter', { mode: feishuMode });
+      const wsAdapter = new FeishuWsAdapter({
+        appId: config.feishu.appId,
+        appSecret: config.feishu.appSecret,
+        defaultAgentId,
+        messageHandler,
+        sendAdapter: feishuAdapter,
+      });
+      await wsAdapter.connect();
+      log.info('Feishu WebSocket adapter started successfully');
+    }
+  }
 
   // Graceful shutdown
   const SHUTDOWN_TIMEOUT_MS = 30_000;

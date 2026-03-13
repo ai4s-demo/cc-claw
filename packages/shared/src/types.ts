@@ -64,6 +64,18 @@ export interface PlatformAdapter {
    * @returns FeedbackAction or null
    */
   parseFeedbackAction?(body: unknown): FeedbackAction | null;
+
+  /**
+   * Optional: Connect to the platform (e.g., establish WebSocket connection).
+   * Used by WebSocket-based adapters.
+   */
+  connect?(): Promise<void>;
+
+  /**
+   * Optional: Disconnect from the platform gracefully.
+   * Used by WebSocket-based adapters.
+   */
+  disconnect?(): Promise<void>;
 }
 
 // ─── Knowledge File Metadata ────────────────────────────────────────

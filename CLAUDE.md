@@ -36,6 +36,16 @@ pnpm lint             # Run ESLint with architecture checks
 pnpm dev              # Start gateway in watch mode
 ```
 
+### Local Development with Feishu WebSocket
+
+For local development, use Feishu's WebSocket mode to avoid needing a public webhook URL:
+
+```bash
+FEISHU_MODE=ws FEISHU_APP_ID=xxx FEISHU_APP_SECRET=xxx pnpm dev
+```
+
+This connects to Feishu's long-connection (长连接) API via WebSocket instead of HTTP webhooks. The WebSocket adapter automatically handles reconnection, heartbeat, and event parsing.
+
 ## Key Conventions
 
 - **Language**: TypeScript (strict mode), Node.js >= 20
