@@ -1,5 +1,5 @@
 import { PlatformAdapter, PlatformMessage, Logger, AuditEntry, CircuitBreakerState } from '@claw/shared';
-import { ClaudeClient, QueryOptions, StreamChunk, SessionManager, TokenTracker, sanitizeUserInput, filterOutput } from '@claw/runtime';
+import { ClaudeClient, QueryOptions, StreamChunk, SessionManager, TokenTracker, sanitizeUserInput, filterOutput, checkGuardrails } from '@claw/runtime';
 import { MessageRouter } from './router';
 import { RateLimiter } from './rate-limiter';
 
@@ -17,6 +17,8 @@ export class MessageHandler {
   private readonly rateLimiter: RateLimiter;
   private readonly sessionManager: SessionManager;
   private readonly circuitBreakers = new Map<string, CircuitBreakerState>();
+  private readonly recentQueries = new Map<string, { text: string; timestamp: number }>();
+  private readonly REPEAT_WINDOW_MS = 5 * 60 * 1000;
   private readonly enableStreaming: boolean;
   private readonly tokenTracker?: TokenTracker;
 
@@ -75,6 +77,42 @@ export class MessageHandler {
       // Override message text with the remaining part, set agentId
       msg.text = cmd.text;
       msg.agentId = cmd.agentId!;
+    }
+
+    if (cmd.type === 'remember') {
+      const agentId = this.router.route(msg);
+      const agentConfig = this.claudeClient.getAgentConfig(agentId);
+      if (agentConfig?.memory?.enabled && cmd.key) {
+        try {
+          const memoryStore = this.claudeClient.getMemoryStore(agentId);
+          memoryStore.setUserContext(`${msg.platform}:${msg.userId}`, cmd.key, cmd.text);
+          await adapter.sendReply(msg, `Remembered: **${cmd.key}** = ${cmd.text}`).catch(() => {});
+        } catch (err) {
+          log.warn('Failed to set user context', { error: String(err) });
+          await adapter.sendReply(msg, 'Failed to save memory.').catch(() => {});
+        }
+      } else {
+        await adapter.sendReply(msg, 'Memory is not enabled for this agent.').catch(() => {});
+      }
+      return;
+    }
+
+    if (cmd.type === 'forget') {
+      const agentId = this.router.route(msg);
+      const agentConfig = this.claudeClient.getAgentConfig(agentId);
+      if (agentConfig?.memory?.enabled) {
+        try {
+          const memoryStore = this.claudeClient.getMemoryStore(agentId);
+          memoryStore.clearUserMemory(`${msg.platform}:${msg.userId}`);
+          await adapter.sendReply(msg, 'Your personal memory has been cleared.').catch(() => {});
+        } catch (err) {
+          log.warn('Failed to clear user memory', { error: String(err) });
+          await adapter.sendReply(msg, 'Failed to clear memory.').catch(() => {});
+        }
+      } else {
+        await adapter.sendReply(msg, 'Memory is not enabled for this agent.').catch(() => {});
+      }
+      return;
     }
 
     const startMs = Date.now();
@@ -153,6 +191,12 @@ export class MessageHandler {
       agentId,
     };
 
+    // Check for repeated question (feedback loop trigger 4)
+    const isRepeat = this.checkForRepeatQuestion(msg.userId, agentId, msg.text);
+    if (isRepeat) {
+      log.info('Repeated question detected', { userId: msg.userId, agentId });
+    }
+
     this.rateLimiter.acquireAgent(agentId);
 
     // Use streaming path if adapter supports updateReply
@@ -188,6 +232,57 @@ export class MessageHandler {
       const agentWorkDir = this.claudeClient.getAgentWorkDir(agentId);
       result.text = filterOutput(result.text, agentWorkDir);
 
+      // Guardrail check
+      const agentConfig = this.claudeClient.getAgentConfig(agentId);
+      if (agentConfig?.guardrails && result.text) {
+        const guardrailResult = checkGuardrails(result.text, agentConfig.guardrails);
+        if (!guardrailResult.passed) {
+          const action = agentConfig.guardrails.onViolation;
+
+          log.warn('Guardrail violation', {
+            agentId,
+            userId: msg.userId,
+            action,
+            violations: guardrailResult.violations,
+          });
+
+          // Feedback loop: record guardrail violation to memory (trigger 3)
+          const violationSummary = guardrailResult.violations.map(v => v.message).join('; ');
+          this.recordFailureToMemory(agentId, {
+            pattern: `Guardrail violation: ${guardrailResult.violations[0].ruleType}`,
+            lesson: `Output violated guardrails: ${violationSummary}. Ensure responses comply with configured output constraints.`,
+          });
+
+          if (action === 'block') {
+            await adapter.sendReply(msg,
+              'The response was blocked by a guardrail policy. Please rephrase your question.'
+            ).catch(() => {});
+            return;
+          }
+
+          if (action === 'retry') {
+            const retryMessage = `${msg.text}\n\n[System: Previous response violated guardrails: ${guardrailResult.violations.map(v => v.message).join('; ')}. Please adjust your response.]`;
+            const retryOpts = { ...queryOpts, userMessage: retryMessage };
+            try {
+              const retryResult = await this.claudeClient.query(retryOpts);
+              retryResult.text = filterOutput(retryResult.text, agentWorkDir);
+              const retryCheck = checkGuardrails(retryResult.text, agentConfig.guardrails);
+              if (!retryCheck.passed) {
+                result.text += `\n\n---\n⚠️ Warning: ${retryCheck.violations.map(v => v.message).join('; ')}`;
+              } else {
+                result.text = retryResult.text;
+              }
+            } catch {
+              result.text += `\n\n---\n⚠️ Warning: ${guardrailResult.violations.map(v => v.message).join('; ')}`;
+            }
+          }
+
+          if (action === 'warn') {
+            result.text += `\n\n---\n⚠️ Warning: ${guardrailResult.violations.map(v => v.message).join('; ')}`;
+          }
+        }
+      }
+
       if (!result.text) {
         await adapter.sendReply(msg, 'Query completed but returned no results.').catch(() => {});
         log.warn('Empty response from agent', { agentId, userId: msg.userId });
@@ -204,12 +299,53 @@ export class MessageHandler {
         agentId,
         totalDurationMs: Date.now() - startMs,
       });
+
+      // Send feedback card after successful reply (non-blocking)
+      if (adapter.sendFeedbackCard) {
+        try {
+          const feedbackQueryId = await adapter.sendFeedbackCard(msg, result.text);
+          log.debug('Feedback card sent', { agentId, userId: msg.userId, feedbackQueryId });
+        } catch (err) {
+          log.warn('Failed to send feedback card', { error: String(err) });
+        }
+      }
+
+      // Record repeated question to agent memory (feedback loop trigger 4)
+      if (isRepeat) {
+        this.recordFailureToMemory(agentId, {
+          pattern: `Repeated question within 5min: ${this.classifyQuery(msg.text)}`,
+          lesson: `Users are re-asking about "${msg.text.substring(0, 60)}..." shortly after receiving an answer. The previous response may have been incomplete or unclear. Provide more thorough answers for this type of query.`,
+        });
+      }
+
+      // Update user memory stats
+      const memConfig = this.claudeClient.getAgentConfig(agentId)?.memory;
+      if (memConfig?.enabled) {
+        try {
+          const memoryStore = this.claudeClient.getMemoryStore(agentId);
+          memoryStore.updateUserStats(
+            `${msg.platform}:${msg.userId}`,
+            msg.userName,
+            result.durationMs,
+          );
+        } catch (err) {
+          log.warn('Failed to update user stats', { error: String(err) });
+        }
+      }
     } catch (error: unknown) {
       const durationMs = Date.now() - startMs;
       const errMsg = error instanceof Error ? error.message : String(error);
 
       // Record failure for circuit breaker
       this.recordFailure(agentId);
+
+      // Feedback loop: record timeout to memory (trigger 1)
+      if (errMsg.includes('timed out')) {
+        this.recordFailureToMemory(agentId, {
+          pattern: `Timeout on query type: ${this.classifyQuery(msg.text)}`,
+          lesson: `Queries like "${msg.text.substring(0, 80)}..." tend to timeout. Break into smaller steps or use filters to limit output.`,
+        });
+      }
 
       log.error('Query failed', {
         platform: msg.platform,
@@ -290,7 +426,27 @@ export class MessageHandler {
 
           // Filter output before sending
           const agentWorkDir = this.claudeClient.getAgentWorkDir(agentId);
-          const finalText = filterOutput(fullText || chunk.content, agentWorkDir);
+          let finalText = filterOutput(fullText || chunk.content, agentWorkDir);
+
+          // Guardrail check on final streamed output
+          const agentConfig = this.claudeClient.getAgentConfig(agentId);
+          if (agentConfig?.guardrails && finalText) {
+            const guardrailResult = checkGuardrails(finalText, agentConfig.guardrails);
+            if (!guardrailResult.passed) {
+              const action = agentConfig.guardrails.onViolation;
+              log.warn('Guardrail violation (streaming)', {
+                agentId, userId: msg.userId, action,
+                violations: guardrailResult.violations,
+              });
+
+              if (action === 'block') {
+                finalText = 'The response was blocked by a guardrail policy. Please rephrase your question.';
+              } else {
+                // For streaming, retry is not practical. Treat retry same as warn.
+                finalText += `\n\n---\n⚠️ Warning: ${guardrailResult.violations.map(v => v.message).join('; ')}`;
+              }
+            }
+          }
 
           // Final update without cursor
           if (adapter.updateReply && messageId) {
@@ -325,6 +481,16 @@ export class MessageHandler {
             sessionId: chunk.sessionId ?? undefined,
           };
           this.emitAudit(audit);
+
+          // Send feedback card after successful streaming reply (non-blocking)
+          if (adapter.sendFeedbackCard && finalText) {
+            try {
+              const feedbackQueryId = await adapter.sendFeedbackCard(msg, finalText);
+              log.debug('Feedback card sent (streaming)', { agentId, userId: msg.userId, feedbackQueryId });
+            } catch (err) {
+              log.warn('Failed to send feedback card (streaming)', { error: String(err) });
+            }
+          }
         } else if (chunk.type === 'error') {
           this.recordFailure(agentId);
           await adapter.sendReply(msg, `Error: ${chunk.content}`).catch(() => {});
@@ -333,6 +499,15 @@ export class MessageHandler {
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error);
       this.recordFailure(agentId);
+
+      // Feedback loop: record timeout to memory (trigger 1, streaming path)
+      if (errMsg.includes('timed out')) {
+        this.recordFailureToMemory(agentId, {
+          pattern: `Timeout on query type: ${this.classifyQuery(msg.text)}`,
+          lesson: `Queries like "${msg.text.substring(0, 80)}..." tend to timeout. Break into smaller steps or use filters to limit output.`,
+        });
+      }
+
       log.error('Stream query failed', { agentId, error: errMsg });
       await adapter.sendReply(msg, `Error processing your query: ${errMsg}`).catch(() => {});
     }
@@ -402,6 +577,12 @@ export class MessageHandler {
         failures: state.failures,
         windowMs: CIRCUIT_BREAKER_WINDOW_MS,
       });
+
+      // Feedback loop: record circuit breaker activation to memory (trigger 2)
+      this.recordFailureToMemory(agentId, {
+        pattern: `Circuit breaker opened: ${state.failures} consecutive failures`,
+        lesson: `Agent experienced ${state.failures} consecutive failures at ${new Date().toISOString()}. Recent queries may be hitting a systemic issue.`,
+      });
     }
   }
 
@@ -411,6 +592,93 @@ export class MessageHandler {
       state.failures = 0;
       state.isOpen = false;
       log.info('Circuit breaker closed after successful request', { agentId });
+    }
+  }
+
+  /**
+   * Record a failure to agent memory (non-blocking, never throws).
+   */
+  private recordFailureToMemory(
+    agentId: string,
+    failure: { pattern: string; lesson: string },
+  ): void {
+    try {
+      const agentConfig = this.claudeClient.getAgentConfig(agentId);
+      if (agentConfig?.memory?.enabled) {
+        const memoryStore = this.claudeClient.getMemoryStore(agentId);
+        memoryStore.addFailure(failure.pattern, failure.lesson);
+      }
+    } catch (err) {
+      log.warn('Failed to record failure to memory', {
+        agentId,
+        error: String(err),
+      });
+    }
+  }
+
+  /**
+   * Classify a query into a general category for deduplication.
+   */
+  private classifyQuery(text: string): string {
+    const lower = text.toLowerCase();
+    if (lower.includes('cost') || lower.includes('billing') || lower.includes('spend')) return 'cost-query';
+    if (lower.includes('eks') || lower.includes('kubernetes') || lower.includes('k8s')) return 'eks-operation';
+    if (lower.includes('security') || lower.includes('iam') || lower.includes('policy')) return 'security-query';
+    if (lower.includes('deploy') || lower.includes('release') || lower.includes('pipeline')) return 'deployment';
+    return 'general';
+  }
+
+  /**
+   * Check if this looks like a repeated question (user unsatisfied with previous answer).
+   */
+  private checkForRepeatQuestion(userId: string, agentId: string, text: string): boolean {
+    const key = `${userId}:${agentId}`;
+    const previous = this.recentQueries.get(key);
+
+    // Always update the record for next comparison
+    this.recentQueries.set(key, { text, timestamp: Date.now() });
+
+    if (!previous) return false;
+    if (Date.now() - previous.timestamp > this.REPEAT_WINDOW_MS) return false;
+
+    return this.isSimilarQuery(previous.text, text);
+  }
+
+  /**
+   * Simple keyword-based similarity check.
+   * Returns true if the two queries share > 50% of their significant words.
+   */
+  private isSimilarQuery(a: string, b: string): boolean {
+    const extractWords = (s: string): Set<string> => {
+      const words = s.toLowerCase()
+        .replace(/[^a-z0-9\u4e00-\u9fff\s]/g, ' ')
+        .split(/\s+/)
+        .filter(w => w.length > 2);
+      return new Set(words);
+    };
+
+    const wordsA = extractWords(a);
+    const wordsB = extractWords(b);
+    if (wordsA.size === 0 || wordsB.size === 0) return false;
+
+    let overlap = 0;
+    for (const w of wordsA) {
+      if (wordsB.has(w)) overlap++;
+    }
+
+    const similarity = overlap / Math.min(wordsA.size, wordsB.size);
+    return similarity > 0.5;
+  }
+
+  /**
+   * Clean up entries older than REPEAT_WINDOW_MS to prevent memory leaks.
+   */
+  cleanupRecentQueries(): void {
+    const now = Date.now();
+    for (const [key, entry] of this.recentQueries) {
+      if (now - entry.timestamp > this.REPEAT_WINDOW_MS) {
+        this.recentQueries.delete(key);
+      }
     }
   }
 

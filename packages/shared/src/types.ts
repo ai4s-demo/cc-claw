@@ -44,6 +44,72 @@ export interface PlatformAdapter {
 
   /** Update an existing reply message (for progressive streaming). Returns a message ID for subsequent updates. */
   updateReply?(msg: PlatformMessage, text: string, messageId?: string): Promise<string>;
+
+  /**
+   * Send an interactive feedback card with thumbs up/down buttons.
+   * Platform-specific implementation (e.g., Feishu interactive card, Slack blocks).
+   * Returns a unique feedback query ID for tracking.
+   *
+   * @param msg - Platform message context
+   * @param agentResponse - The agent's response text (for context in callback)
+   * @returns feedbackQueryId - Unique identifier for this feedback request
+   */
+  sendFeedbackCard?(msg: PlatformMessage, agentResponse: string): Promise<string>;
+
+  /**
+   * Parse feedback action callback from webhook body.
+   * Returns null if not a feedback action.
+   *
+   * @param body - Raw webhook body
+   * @returns FeedbackAction or null
+   */
+  parseFeedbackAction?(body: unknown): FeedbackAction | null;
+}
+
+// ─── Knowledge File Metadata ────────────────────────────────────────
+
+export interface KnowledgeFileMeta {
+  /** Relative filename within knowledge/ directory */
+  fileName: string;
+  /** 1 = inject summary, 2 = list name + description, 3 = hidden (discover via Grep) */
+  tier: 1 | 2 | 3;
+  /** One-line summary. Required for tier 1, recommended for tier 2. */
+  summary: string;
+  /** Search keywords for relevance matching (future use) */
+  keywords: string[];
+  /** File size in bytes (for logging/debugging) */
+  sizeBytes: number;
+}
+
+// ─── Guardrail Config ──────────────────────────────────────────────
+
+export type ViolationAction = 'warn' | 'block' | 'retry';
+
+export interface GuardrailPattern {
+  /** Regex pattern string (will be compiled with RegExp) */
+  pattern: string;
+  /** Human-readable message explaining why this pattern matters */
+  message: string;
+}
+
+export interface GuardrailConfig {
+  /** Output must match at least one of these patterns to pass (OR semantics) */
+  outputMustContain: GuardrailPattern[];
+  /** Output must NOT match any of these patterns */
+  outputMustNotContain: GuardrailPattern[];
+  /** Maximum response length in characters. 0 = unlimited. */
+  maxResponseLength: number;
+  /** What to do when a guardrail is violated */
+  onViolation: ViolationAction;
+}
+
+export interface GuardrailViolation {
+  /** Which rule type was violated */
+  ruleType: 'must_contain' | 'must_not_contain' | 'max_length';
+  /** The pattern that triggered (or 'max_response_length' for length) */
+  pattern: string;
+  /** The human-readable violation message */
+  message: string;
 }
 
 // ─── Agent Config ───────────────────────────────────────────────────
@@ -67,6 +133,104 @@ export interface AgentConfig {
   maxTurns?: number;
   /** Skip permission prompts (use with caution in controlled environments) */
   dangerouslySkipPermissions?: boolean;
+  /** Parsed knowledge file metadata, populated by agent-loader */
+  knowledgeFiles?: KnowledgeFileMeta[];
+  /** Optional guardrail configuration for output validation */
+  guardrails?: GuardrailConfig;
+  /** Memory system configuration */
+  memory?: MemoryConfig;
+
+  /**
+   * Optional output schema for structured output validation.
+   * If specified, agent output is validated before sending.
+   */
+  outputSchema?: OutputSchemaConfig;
+
+  /** Available sub-agents for orchestration (populated by agent-loader) */
+  availableAgents?: AvailableAgent[];
+}
+
+// ─── Agent Memory ──────────────────────────────────────────────────
+
+export interface FailureRecord {
+  /** Short description of the failure pattern */
+  pattern: string;
+  /** Operational lesson learned */
+  lesson: string;
+  /** When this was first observed */
+  firstOccurredAt: string;
+  /** When this was last observed */
+  lastOccurredAt: string;
+  /** How many times this has been observed */
+  occurrences: number;
+}
+
+export interface OperationalPattern {
+  /** Description of the pattern */
+  description: string;
+  /** Recommended approach */
+  bestApproach: string;
+  /** Confidence level */
+  confidence: 'low' | 'medium' | 'high';
+}
+
+export interface AgentMemory {
+  version: 1;
+  lastUpdated: string;
+  failures: FailureRecord[];
+  patterns: OperationalPattern[];
+
+  /**
+   * User feedback history (max 30 most recent entries).
+   * Positive feedback helps identify successful patterns.
+   * Negative feedback highlights areas for improvement.
+   */
+  feedback?: FeedbackEntry[];
+}
+
+// ─── User Memory ───────────────────────────────────────────────────
+
+export interface UserPreferences {
+  language?: string;
+  outputFormat?: string;
+  verbosity?: string;
+}
+
+export interface UserContextEntry {
+  key: string;
+  value: string;
+  setAt: string;
+}
+
+export interface RecentTopic {
+  topic: string;
+  lastMentioned: string;
+}
+
+export interface UserStats {
+  totalQueries: number;
+  avgResponseTimeMs: number;
+  mostUsedSkills: string[];
+}
+
+export interface UserMemory {
+  userId: string;
+  displayName: string;
+  lastActiveAt: string;
+  preferences: UserPreferences;
+  context: UserContextEntry[];
+  recentTopics: RecentTopic[];
+  stats: UserStats;
+}
+
+// ─── Memory Config ─────────────────────────────────────────────────
+
+export interface MemoryConfig {
+  enabled: boolean;
+  /** Max chars for user context injection (default 500) */
+  userContextMaxChars: number;
+  /** Max chars for agent notes injection (default 1500) */
+  agentNotesMaxChars: number;
 }
 
 // ─── Session Entry ──────────────────────────────────────────────────
@@ -91,6 +255,8 @@ export interface AuditEntry {
   sessionId?: string;
   inputTokens?: number;
   outputTokens?: number;
+  /** Guardrail violations detected on this query's output */
+  guardrailViolations?: GuardrailViolation[];
 }
 
 // ─── Rate Limit Config ──────────────────────────────────────────────
@@ -117,4 +283,98 @@ export interface CircuitBreakerState {
   failures: number;
   lastFailureAt: number;
   isOpen: boolean;
+}
+
+// ─── Feedback Types ─────────────────────────────────────────────────
+
+export interface FeedbackAction {
+  /** Unique feedback query ID (generated by sendFeedbackCard) */
+  feedbackQueryId: string;
+  /** User who provided feedback */
+  userId: string;
+  /** Agent that generated the response */
+  agentId: string;
+  /** Sentiment: 'positive' | 'negative' */
+  sentiment: 'positive' | 'negative';
+  /** Original agent response text (for memory entry) */
+  agentResponse: string;
+  /** Original user query (for context) */
+  userQuery: string;
+}
+
+export interface FeedbackEntry {
+  /** When feedback was provided */
+  timestamp: string;
+  /** User query that prompted the response */
+  query: string;
+  /** Agent response (truncated to first 200 chars for storage) */
+  response: string;
+  /** 'positive' | 'negative' */
+  sentiment: 'positive' | 'negative';
+}
+
+// ─── Output Schema Types ────────────────────────────────────────────
+
+/**
+ * JSON Schema subset for output validation.
+ * Supports basic types, required fields, properties, items.
+ */
+export interface OutputSchema {
+  type: 'object' | 'array' | 'string' | 'number' | 'boolean';
+  required?: string[];
+  properties?: Record<string, OutputSchema>;
+  items?: OutputSchema;
+  enum?: (string | number | boolean)[];
+}
+
+export interface OutputSchemaConfig {
+  /** Parsed schema object */
+  schema: OutputSchema;
+  /** What to do on validation failure: 'warn' | 'block' */
+  onViolation: 'warn' | 'block';
+}
+
+// ─── Agent Orchestration (P2) ───────────────────────────────────────
+
+/**
+ * Available sub-agent for orchestration.
+ * Sub-agents are exposed as tools to orchestrator agents.
+ */
+export interface AvailableAgent {
+  /** Sub-agent ID (must match agent directory name) */
+  id: string;
+  /** Description shown to orchestrator agent as tool description */
+  description: string;
+}
+
+/**
+ * Options for invoking a sub-agent through the internal API.
+ */
+export interface SubAgentQueryOptions {
+  /** Target sub-agent ID */
+  agentId: string;
+  /** Message for the sub-agent */
+  message: string;
+  /** Orchestrator agent ID (for audit trail) */
+  parentAgentId: string;
+  /** Original user ID (for memory context) */
+  userId: string;
+  /** Original platform (for memory context) */
+  platform: string;
+  /** Remaining timeout budget in ms (optional) */
+  timeoutMs?: number;
+}
+
+/**
+ * Result from sub-agent invocation.
+ */
+export interface SubAgentQueryResult {
+  /** Sub-agent response (truncated if needed) */
+  text: string;
+  /** Duration in milliseconds */
+  durationMs: number;
+  /** Whether result was truncated */
+  truncated: boolean;
+  /** Sub-agent ID (echo) */
+  agentId: string;
 }

@@ -299,6 +299,21 @@ export class SlackAdapter implements PlatformAdapter {
     });
   }
 
+  /**
+   * Send an interactive feedback card (stub - not implemented for Slack yet).
+   */
+  async sendFeedbackCard(_msg: PlatformMessage, _agentResponse: string): Promise<string> {
+    log.debug('sendFeedbackCard not implemented for Slack');
+    return crypto.randomUUID(); // Return dummy ID for logging
+  }
+
+  /**
+   * Parse feedback action callback (stub - not implemented for Slack yet).
+   */
+  parseFeedbackAction(_body: unknown): import('@claw/shared').FeedbackAction | null {
+    return null; // Not implemented
+  }
+
   private cleanSeenEvents(): void {
     const cutoff = Date.now() - 10 * 60 * 1000;
     let cleaned = 0;

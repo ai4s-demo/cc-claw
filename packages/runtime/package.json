@@ -10,7 +10,8 @@
   },
   "dependencies": {
     "@claw/shared": "workspace:*",
-    "ioredis": "^5.10.0"
+    "ioredis": "^5.10.0",
+    "yaml": "^2.8.2"
   },
   "devDependencies": {
     "@types/ioredis": "^5.0.0",

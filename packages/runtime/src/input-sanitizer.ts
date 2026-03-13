@@ -31,7 +31,7 @@ export function sanitizeUserInput(
   const warnings: string[] = [];
 
   // Strip control characters except newline (\n), carriage return (\r), and tab (\t)
-  // eslint-disable-next-line no-control-regex
+   
   let clean = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
 
   // Detect prompt injection patterns

@@ -190,7 +190,6 @@ export class FeishuAdapter implements PlatformAdapter {
    */
   async sendAgentCard(msg: PlatformMessage, agents: string[], currentAgent: string): Promise<void> {
     const ctx = msg.replyContext as { chatId: string; messageId: string };
-    const token = await this.getTenantAccessToken();
 
     const buttons = agents.map(a => ({
       tag: 'button',
@@ -220,6 +219,105 @@ export class FeishuAdapter implements PlatformAdapter {
       ],
     };
 
+    await this.sendFeishuCard(ctx.messageId, card);
+    log.info('Agent card sent', { chatId: ctx.chatId });
+  }
+
+  /**
+   * Handle card action callback (user clicked an agent button).
+   * Returns the selected agentId or null.
+   */
+  parseCardAction(body: unknown): { userId: string; agentId: string } | null {
+    const payload = body as Record<string, unknown>;
+    // Feishu card callback has action field
+    const action = payload.action as Record<string, unknown> | undefined;
+    if (!action?.value) return null;
+    const value = action.value as Record<string, string>;
+    if (value.action !== 'switch_agent' || !value.agent_id) return null;
+    const userId = (payload.open_id as string) || '';
+    return { userId, agentId: value.agent_id };
+  }
+
+  /**
+   * Send an interactive feedback card with thumbs up/down buttons.
+   */
+  async sendFeedbackCard(msg: PlatformMessage, agentResponse: string): Promise<string> {
+    const ctx = msg.replyContext as { chatId: string; messageId: string };
+    const feedbackQueryId = crypto.randomUUID();
+
+    const card = {
+      config: { wide_screen_mode: true },
+      elements: [
+        {
+          tag: 'div',
+          text: { tag: 'plain_text', content: 'Was this response helpful?' },
+        },
+        {
+          tag: 'action',
+          actions: [
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '👍 Helpful' },
+              type: 'primary',
+              value: {
+                action: 'feedback',
+                feedback_query_id: feedbackQueryId,
+                agent_id: msg.agentId,
+                sentiment: 'positive',
+                user_query: msg.text.substring(0, 200),
+                agent_response: agentResponse.substring(0, 200),
+              },
+            },
+            {
+              tag: 'button',
+              text: { tag: 'plain_text', content: '👎 Not Helpful' },
+              type: 'default',
+              value: {
+                action: 'feedback',
+                feedback_query_id: feedbackQueryId,
+                agent_id: msg.agentId,
+                sentiment: 'negative',
+                user_query: msg.text.substring(0, 200),
+                agent_response: agentResponse.substring(0, 200),
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    // Send using same logic as sendAgentCard
+    await this.sendFeishuCard(ctx.messageId, card);
+    return feedbackQueryId;
+  }
+
+  /**
+   * Parse feedback action callback from webhook body.
+   */
+  parseFeedbackAction(body: unknown): import('@claw/shared').FeedbackAction | null {
+    const payload = body as Record<string, unknown>;
+    const action = payload.action as Record<string, unknown> | undefined;
+    if (!action?.value) return null;
+
+    const value = action.value as Record<string, string>;
+    if (value.action !== 'feedback') return null;
+
+    return {
+      feedbackQueryId: value.feedback_query_id,
+      userId: (payload.open_id as string) || '',
+      agentId: value.agent_id,
+      sentiment: value.sentiment as 'positive' | 'negative',
+      agentResponse: value.agent_response,
+      userQuery: value.user_query,
+    };
+  }
+
+  /**
+   * Send a Feishu interactive card as a reply to a message.
+   */
+  private async sendFeishuCard(replyToMessageId: string, card: unknown): Promise<void> {
+    const token = await this.getTenantAccessToken();
+
     const payload = JSON.stringify({
       content: JSON.stringify(card),
       msg_type: 'interactive',
@@ -229,7 +327,7 @@ export class FeishuAdapter implements PlatformAdapter {
       const req = https.request(
         {
           hostname: 'open.feishu.cn',
-          path: `/open-apis/im/v1/messages/${ctx.messageId}/reply`,
+          path: `/open-apis/im/v1/messages/${replyToMessageId}/reply`,
           method: 'POST',
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
@@ -246,7 +344,7 @@ export class FeishuAdapter implements PlatformAdapter {
                 log.error('Feishu card send error', { code: result.code, msg: result.msg });
                 reject(new Error(`Feishu card error: ${result.msg}`));
               } else {
-                log.info('Agent card sent', { chatId: ctx.chatId });
+                log.info('Feishu card sent', { messageId: replyToMessageId });
                 resolve();
               }
             } catch (e) { reject(e); }
@@ -257,21 +355,6 @@ export class FeishuAdapter implements PlatformAdapter {
       req.write(payload);
       req.end();
     });
-  }
-
-  /**
-   * Handle card action callback (user clicked an agent button).
-   * Returns the selected agentId or null.
-   */
-  parseCardAction(body: unknown): { userId: string; agentId: string } | null {
-    const payload = body as Record<string, unknown>;
-    // Feishu card callback has action field
-    const action = payload.action as Record<string, unknown> | undefined;
-    if (!action?.value) return null;
-    const value = action.value as Record<string, string>;
-    if (value.action !== 'switch_agent' || !value.agent_id) return null;
-    const userId = (payload.open_id as string) || '';
-    return { userId, agentId: value.agent_id };
   }
 
   async updateReply(msg: PlatformMessage, text: string, messageId?: string): Promise<string> {

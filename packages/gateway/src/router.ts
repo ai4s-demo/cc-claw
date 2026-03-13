@@ -18,8 +18,9 @@ export interface ChannelBinding {
  * Result of parsing a user message for commands.
  */
 export interface ParsedCommand {
-  type: 'help' | 'new' | 'switch' | 'agents' | 'message';
+  type: 'help' | 'new' | 'switch' | 'agents' | 'remember' | 'forget' | 'message';
   agentId?: string;
+  key?: string;
   text: string; // Remaining text after command is stripped
 }
 
@@ -87,6 +88,24 @@ export class MessageRouter {
     }
     if (text === '/agents' || text === '切换') {
       return { type: 'agents', text: '' };
+    }
+
+    // /remember <key> <value>
+    if (text.startsWith('/remember ')) {
+      const rest = text.slice('/remember '.length).trim();
+      const spaceIdx = rest.indexOf(' ');
+      if (spaceIdx > 0) {
+        return {
+          type: 'remember',
+          key: rest.slice(0, spaceIdx),
+          text: rest.slice(spaceIdx + 1),
+        };
+      }
+    }
+
+    // /forget
+    if (text === '/forget' || text === '/forget all') {
+      return { type: 'forget', text: '' };
     }
 
     // Check for /<agent-name> prefix

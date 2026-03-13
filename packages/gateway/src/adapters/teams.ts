@@ -43,7 +43,7 @@ export class TeamsAdapter implements PlatformAdapter {
   private initBotFramework(): void {
     try {
       // Dynamic import to avoid hard dependency if botbuilder is not installed
-      // eslint-disable-next-line @typescript-eslint/no-var-requires
+       
       const { CloudAdapter, ConfigurationBotFrameworkAuthentication } = require('botbuilder');
 
       const botAuth = new ConfigurationBotFrameworkAuthentication({
@@ -192,6 +192,22 @@ export class TeamsAdapter implements PlatformAdapter {
       userId: msg.userId,
       chunks: chunks.length,
     });
+  }
+
+  /**
+   * Send an interactive feedback card (stub - not implemented for Teams yet).
+   */
+  async sendFeedbackCard(_msg: PlatformMessage, _agentResponse: string): Promise<string> {
+    const crypto = require('crypto');
+    log.debug('sendFeedbackCard not implemented for Teams');
+    return crypto.randomUUID(); // Return dummy ID for logging
+  }
+
+  /**
+   * Parse feedback action callback (stub - not implemented for Teams yet).
+   */
+  parseFeedbackAction(_body: unknown): import('@claw/shared').FeedbackAction | null {
+    return null; // Not implemented
   }
 }
 

@@ -43,6 +43,16 @@ describe('MessageHandler', () => {
     };
   }
 
+  function makeMockSessionManager() {
+    return {
+      get: jest.fn().mockResolvedValue(null),
+      set: jest.fn().mockResolvedValue(undefined),
+      touch: jest.fn().mockResolvedValue(undefined),
+      expire: jest.fn().mockResolvedValue(undefined),
+      cleanup: jest.fn().mockReturnValue(0),
+    } as any;
+  }
+
   it('routes message, queries claude, and sends reply', async () => {
     const mockClaudeClient = {
       query: jest.fn().mockResolvedValue({ text: 'Hello from Claude!', sessionId: 'sess-1', durationMs: 100 }),
@@ -51,10 +61,13 @@ describe('MessageHandler', () => {
         userName: 'User 1', query: 'hello', responseLength: 18,
         durationMs: 100, success: true,
       }),
+      getAgentWorkDir: jest.fn().mockReturnValue('/tmp/test-agent'),
+      getAgentConfig: jest.fn().mockReturnValue(undefined),
+      getMemoryStore: jest.fn(),
     } as any;
 
     const router = new MessageRouter('test-agent', ['test-agent']);
-    const handler = new MessageHandler(mockClaudeClient, router);
+    const handler = new MessageHandler(mockClaudeClient, router, makeMockSessionManager());
     const adapter = makeAdapter();
     const msg = makeMsg();
 
@@ -77,10 +90,13 @@ describe('MessageHandler', () => {
     const mockClaudeClient = {
       query: jest.fn().mockRejectedValue(new Error('Claude Code timed out after 300s')),
       buildAuditEntry: jest.fn(),
+      getAgentWorkDir: jest.fn().mockReturnValue('/tmp/test-agent'),
+      getAgentConfig: jest.fn().mockReturnValue(undefined),
+      getMemoryStore: jest.fn(),
     } as any;
 
     const router = new MessageRouter('test-agent', ['test-agent']);
-    const handler = new MessageHandler(mockClaudeClient, router);
+    const handler = new MessageHandler(mockClaudeClient, router, makeMockSessionManager());
     const adapter = makeAdapter();
 
     await handler.handleMessage(adapter, makeMsg());
@@ -93,10 +109,13 @@ describe('MessageHandler', () => {
     const mockClaudeClient = {
       query: jest.fn().mockRejectedValue(new Error('spawn error')),
       buildAuditEntry: jest.fn(),
+      getAgentWorkDir: jest.fn().mockReturnValue('/tmp/test-agent'),
+      getAgentConfig: jest.fn().mockReturnValue(undefined),
+      getMemoryStore: jest.fn(),
     } as any;
 
     const router = new MessageRouter('test-agent', ['test-agent']);
-    const handler = new MessageHandler(mockClaudeClient, router);
+    const handler = new MessageHandler(mockClaudeClient, router, makeMockSessionManager());
     const adapter = makeAdapter();
 
     await handler.handleMessage(adapter, makeMsg());
@@ -113,10 +132,13 @@ describe('MessageHandler', () => {
         userName: 'User 1', query: 'hello', responseLength: 5,
         durationMs: 50, success: true,
       }),
+      getAgentWorkDir: jest.fn().mockReturnValue('/tmp/test-agent'),
+      getAgentConfig: jest.fn().mockReturnValue(undefined),
+      getMemoryStore: jest.fn(),
     } as any;
 
     const router = new MessageRouter('test-agent', ['test-agent']);
-    const handler = new MessageHandler(mockClaudeClient, router);
+    const handler = new MessageHandler(mockClaudeClient, router, makeMockSessionManager());
     const adapter = makeAdapter();
 
     await handler.handleMessage(adapter, makeMsg());
@@ -134,10 +156,13 @@ describe('MessageHandler', () => {
         userName: 'User 1', query: 'hello', responseLength: 5,
         durationMs: 50, success: true,
       }),
+      getAgentWorkDir: jest.fn().mockReturnValue('/tmp/test-agent'),
+      getAgentConfig: jest.fn().mockReturnValue(undefined),
+      getMemoryStore: jest.fn(),
     } as any;
 
     const router = new MessageRouter('test-agent', ['test-agent']);
-    const handler = new MessageHandler(mockClaudeClient, router);
+    const handler = new MessageHandler(mockClaudeClient, router, makeMockSessionManager());
     const adapter = makeAdapter();
 
     await handler.handleMessage(adapter, makeMsg());

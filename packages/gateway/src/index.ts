@@ -35,12 +35,16 @@ async function main(): Promise<void> {
 
   log.info('Agents loaded', { agents: agentNames, defaultAgentId });
 
+  // Generate internal API token for agent orchestration
+  const internalToken = process.env.CLAW_INTERNAL_TOKEN || generateInternalToken();
+  log.info('Internal API token generated', { tokenLength: internalToken.length });
+
   // Initialize runtime with optional Redis session store
   const sessionStore = process.env.REDIS_URL
     ? new RedisSessionStore({ url: process.env.REDIS_URL })
     : new InMemorySessionStore();
   const sessions = new SessionManager(undefined, sessionStore);
-  const claudeClient = new ClaudeClient(agents, sessions);
+  const claudeClient = new ClaudeClient(agents, sessions, internalToken);
 
   // Initialize adapters
   const adapters = new Map<string, PlatformAdapter>();
@@ -92,6 +96,12 @@ async function main(): Promise<void> {
   const enableStreaming = process.env.CLAW_STREAMING === '1';
   const messageHandler = new MessageHandler(claudeClient, router, sessions, rateLimiter, enableStreaming);
 
+  // Cleanup timer: prevent memory leaks in recentQueries map on long-running servers
+  const cleanupTimer = setInterval(() => {
+    messageHandler.cleanupRecentQueries();
+  }, 5 * 60 * 1000); // 5 minutes
+  cleanupTimer.unref();
+
   // Agent reload callback for admin API
   const onAgentChanged = (agentId: string) => {
     log.info('Agent changed, reloading', { agentId });
@@ -109,6 +119,7 @@ async function main(): Promise<void> {
     jwtSecret: config.jwtSecret || undefined,
     agentsDir,
     onAgentChanged,
+    internalToken,
   };
 
   const server = createServer(serverOpts);
@@ -141,3 +152,11 @@ main().catch((err) => {
   log.error('Fatal startup error', { error: String(err), stack: (err as Error).stack });
   process.exit(1);
 });
+
+/**
+ * Generate a random internal API token for agent orchestration.
+ */
+function generateInternalToken(): string {
+  const crypto = require('crypto');
+  return crypto.randomBytes(32).toString('hex');
+}

@@ -6,7 +6,8 @@ export { InMemorySessionStore } from './session-store';
 export { RedisSessionStore } from './redis-session-store';
 export type { RedisSessionStoreOptions } from './redis-session-store';
 export { loadAgents, reloadAgent } from './agent-loader';
-export { buildClaudeMd } from './claudemd-builder';
+export { buildClaudeMd, parseFrontMatter } from './claudemd-builder';
+export type { BuildClaudeMdOptions } from './claudemd-builder';
 export { loadMcpConfig } from './mcp-loader';
 export { ToolTemplateManager, generateMcpServer } from './tool-templates';
 export type {
@@ -21,3 +22,8 @@ export type { TokenUsage } from './token-tracker';
 export { sanitizeUserInput } from './input-sanitizer';
 export type { SanitizeResult } from './input-sanitizer';
 export { filterOutput } from './output-filter';
+export { MemoryStore } from './memory-store';
+export { checkGuardrails, validateSchema } from './guardrail-checker';
+export type { GuardrailResult, SchemaValidationResult } from './guardrail-checker';
+export { AgentTemplateManager, generateAgentMcpServer } from './agent-templates';
+export type { AgentMcpContext } from './agent-templates';

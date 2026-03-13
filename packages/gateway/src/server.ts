@@ -26,6 +26,7 @@ export interface ServerOptions {
   jwtSecret?: string;
   agentsDir?: string;
   onAgentChanged?: (agentId: string) => void;
+  internalToken?: string;
 }
 
 export function createServer(opts: ServerOptions): http.Server {
@@ -71,6 +72,116 @@ export function createServer(opts: ServerOptions): http.Server {
     },
   });
 
+  // POST /internal/agent-query -> internal sub-agent invocation
+  routes.push({
+    method: 'POST',
+    path: '/internal/agent-query',
+    handler: async (req, res, body) => {
+      if (!opts.claudeClient) {
+        res.writeHead(501, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'ClaudeClient not available' }));
+        return;
+      }
+
+      // Authenticate with internal token
+      const token = req.headers['x-internal-token'];
+      if (!opts.internalToken || token !== opts.internalToken) {
+        log.warn('Unauthorized internal API request', { hasToken: !!token, hasExpectedToken: !!opts.internalToken });
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized' }));
+        return;
+      }
+
+      const payload = body as import('@claw/shared').SubAgentQueryOptions;
+      const { agentId, message, parentAgentId, userId, platform, timeoutMs } = payload;
+
+      if (!agentId || !message) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'agentId and message are required' }));
+        return;
+      }
+
+      log.info('Internal sub-agent query', {
+        agentId,
+        parentAgentId,
+        userId,
+        platform,
+        messageLength: message.length,
+        requestedTimeoutMs: timeoutMs,
+      });
+
+      try {
+        const startMs = Date.now();
+
+        // Get sub-agent config to calculate effective timeout
+        const subAgentConfig = opts.claudeClient.getAgentConfig(agentId);
+        if (!subAgentConfig) {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ text: `Error: Agent "${agentId}" not found`, durationMs: 0, truncated: false, agentId }));
+          return;
+        }
+
+        // Calculate effective timeout: min(requested, sub-agent config, 300s default)
+        const effectiveTimeoutMs = Math.min(
+          timeoutMs || 300000,
+          subAgentConfig.timeoutMs || 300000
+        );
+
+        // Invoke sub-agent through ClaudeClient
+        const result = await opts.claudeClient.query({
+          userMessage: message,
+          platform: platform || 'internal',
+          userId: userId || parentAgentId,
+          userName: userId || parentAgentId,
+          agentId,
+        });
+
+        const durationMs = Date.now() - startMs;
+
+        // Truncate result if needed
+        const maxLength = parseInt(process.env.MAX_SUB_AGENT_RESULT_LENGTH || '4000', 10);
+        let text = result.text;
+        let truncated = false;
+        if (text.length > maxLength) {
+          text = text.substring(0, maxLength) + `\n... (result truncated to ${maxLength} chars)`;
+          truncated = true;
+        }
+
+        log.info('Sub-agent query completed', {
+          agentId,
+          parentAgentId,
+          durationMs,
+          resultLength: text.length,
+          truncated,
+        });
+
+        const response: import('@claw/shared').SubAgentQueryResult = {
+          text,
+          durationMs,
+          truncated,
+          agentId,
+        };
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(response));
+      } catch (error) {
+        const durationMs = Date.now() - Date.now();
+        log.error('Sub-agent query error', { agentId, error: String(error) });
+
+        // Return error as text (not HTTP error) so MCP tool sees it as a result
+        const response: import('@claw/shared').SubAgentQueryResult = {
+          text: `Error invoking agent "${agentId}": ${String(error)}`,
+          durationMs,
+          truncated: false,
+          agentId,
+        };
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(response));
+      }
+    },
+  });
+
   // POST /api/messages/:platform -> webhook handler
   // Track which platforms need raw HTTP (e.g. Teams/Bot Framework)
   const rawHttpPlatforms = new Set<string>();
@@ -83,6 +194,42 @@ export function createServer(opts: ServerOptions): http.Server {
       path: `/api/messages/${platform}`,
       handler: async (req, res, body) => {
         log.info('Webhook received', { platform, url: req.url });
+
+        // Check for feedback action first (before normal message handling)
+        if (adapter.parseFeedbackAction) {
+          const feedbackAction = adapter.parseFeedbackAction(body);
+          if (feedbackAction && opts.claudeClient) {
+            try {
+              const memoryStore = opts.claudeClient.getMemoryStore(feedbackAction.agentId);
+              memoryStore.addFeedback(
+                feedbackAction.userQuery,
+                feedbackAction.agentResponse,
+                feedbackAction.sentiment
+              );
+
+              log.info('Feedback recorded', {
+                agentId: feedbackAction.agentId,
+                userId: feedbackAction.userId,
+                sentiment: feedbackAction.sentiment,
+              });
+
+              // Acknowledge with a success response (webhook already responded by adapter)
+              if (!res.headersSent) {
+                res.writeHead(200);
+                res.end();
+              }
+            } catch (err) {
+              log.error('Failed to record feedback', { error: String(err) });
+              if (!res.headersSent) {
+                res.writeHead(500);
+                res.end();
+              }
+            }
+            return;
+          }
+        }
+
+        // Normal message handling
         const msg = await adapter.handleWebhook(req, res, body);
         if (msg) {
           // Process asynchronously so we don't block the webhook response
