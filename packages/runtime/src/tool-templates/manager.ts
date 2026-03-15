@@ -93,10 +93,32 @@ export class ToolTemplateManager {
 
   /**
    * Deploy all tool templates found in agentDir to workDir.
+   * Also deploys shared tools referenced in sharedToolPaths.
    */
-  deployTools(agentDir: string, workDir: string): void {
+  deployTools(agentDir: string, workDir: string, sharedToolPaths?: Map<string, string>): void {
     const templates = this.loadTemplates(agentDir);
-    if (templates.length === 0) {
+
+    // Load shared tool templates
+    const sharedTemplates: ToolTemplate[] = [];
+    if (sharedToolPaths) {
+      for (const [name, filePath] of sharedToolPaths) {
+        try {
+          const raw = fs.readFileSync(filePath, 'utf-8');
+          const template = this.parseToolTemplate(raw, filePath);
+          // Only add if not overridden by agent-private tool
+          if (!templates.find(t => t.name === template.name)) {
+            sharedTemplates.push(template);
+          } else {
+            log.info('Shared tool overridden by agent-private tool', { name });
+          }
+        } catch (err) {
+          log.error('Failed to load shared tool', { name, filePath, error: String(err) });
+        }
+      }
+    }
+
+    const allTemplates = [...templates, ...sharedTemplates];
+    if (allTemplates.length === 0) {
       log.debug('No tool templates to deploy', { agentDir });
       return;
     }
@@ -104,15 +126,16 @@ export class ToolTemplateManager {
     log.info('Deploying tool templates', {
       agentDir,
       workDir,
-      templateCount: templates.length,
-      templateNames: templates.map((t) => t.name),
+      privateCount: templates.length,
+      sharedCount: sharedTemplates.length,
+      templateNames: allTemplates.map((t) => t.name),
     });
 
-    for (const template of templates) {
+    for (const template of allTemplates) {
       this.deployTool(template, workDir);
     }
 
-    log.info('All tool templates deployed', { count: templates.length });
+    log.info('All tool templates deployed', { count: allTemplates.length });
   }
 
   private parseToolTemplate(raw: string, filePath: string): ToolTemplate {

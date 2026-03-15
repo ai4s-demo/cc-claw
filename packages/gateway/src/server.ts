@@ -2,7 +2,7 @@ import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
 import { Logger } from '@claw/shared';
-import { ClaudeClient, StreamChunk } from '@claw/runtime';
+import { ClaudeClient, StreamChunk, AgentBuilder } from '@claw/runtime';
 import { PlatformAdapter, PlatformMessage } from './adapters/types';
 import { MessageHandler } from './message-handler';
 import { buildAdminRoutes, createAdminHandler } from './admin-api';
@@ -25,8 +25,10 @@ export interface ServerOptions {
   adminApiKey?: string;
   jwtSecret?: string;
   agentsDir?: string;
+  toolsDir?: string;
   onAgentChanged?: (agentId: string) => void;
   internalToken?: string;
+  agentBuilder?: AgentBuilder;
 }
 
 export function createServer(opts: ServerOptions): http.Server {
@@ -417,6 +419,7 @@ export function createServer(opts: ServerOptions): http.Server {
         adminApiKey: opts.adminApiKey,
         jwtSecret: opts.jwtSecret,
         onAgentChanged: opts.onAgentChanged,
+        agentBuilder: opts.agentBuilder,
       })
     : [];
   const adminHandler = createAdminHandler(adminRoutes, opts.adminApiKey, opts.jwtSecret);

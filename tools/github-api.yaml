@@ -1,0 +1,27 @@
+name: github-api
+type: rest-api
+description: "Query GitHub repositories, issues, pull requests, and user data"
+tags: [github, git, devops, ci-cd]
+version: "1.0"
+
+config:
+  baseUrl: https://api.github.com
+  auth:
+    type: bearer
+    token: ${GITHUB_TOKEN}
+  endpoints:
+    - name: get_repo
+      method: GET
+      path: /repos/{owner}/{repo}
+      params: [owner, repo]
+      description: Get repository details including stars, forks, and description
+    - name: list_issues
+      method: GET
+      path: /repos/{owner}/{repo}/issues
+      params: [owner, repo, state, labels]
+      description: List issues for a repository, filterable by state and labels
+    - name: list_pulls
+      method: GET
+      path: /repos/{owner}/{repo}/pulls
+      params: [owner, repo, state]
+      description: List pull requests for a repository

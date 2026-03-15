@@ -27,3 +27,6 @@ export { checkGuardrails, validateSchema } from './guardrail-checker';
 export type { GuardrailResult, SchemaValidationResult } from './guardrail-checker';
 export { AgentTemplateManager, generateAgentMcpServer } from './agent-templates';
 export type { AgentMcpContext } from './agent-templates';
+export { ToolRegistry } from './tool-registry';
+export { AgentBuilder } from './agent-builder';
+export type { AgentBuilderOptions } from './agent-builder';

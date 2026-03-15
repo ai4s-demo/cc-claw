@@ -160,6 +160,8 @@ export interface AgentConfig {
 
   /** Available sub-agents for orchestration (populated by agent-loader) */
   availableAgents?: AvailableAgent[];
+  /** Referenced shared tools from the platform tool registry */
+  sharedTools?: string[];
 }
 
 // ─── Agent Memory ──────────────────────────────────────────────────
@@ -344,6 +346,104 @@ export interface OutputSchemaConfig {
   schema: OutputSchema;
   /** What to do on validation failure: 'warn' | 'block' */
   onViolation: 'warn' | 'block';
+}
+
+// ─── Shared Tool Metadata ──────────────────────────────────────────
+
+export interface SharedToolMeta {
+  /** Tool name (matches YAML filename without extension) */
+  name: string;
+  /** Tool type */
+  type: 'rest-api' | 'database' | 'shell-script';
+  /** Human-readable description */
+  description: string;
+  /** Tags for categorization and search */
+  tags: string[];
+  /** Semantic version */
+  version: string;
+  /** Brief summary of capabilities (endpoints/queries/scripts) */
+  capabilities: string[];
+}
+
+// ─── Agent Builder Types ──────────────────────────────────────────
+
+export type BuildStage = 'analyze' | 'design' | 'tools' | 'configure' | 'knowledge' | 'review' | 'deploy';
+export type BuildStatus = 'pending' | 'running' | 'done' | 'error' | 'waiting';
+
+export interface AgentBuildRequest {
+  /** Natural language description of the desired agent */
+  description: string;
+  /** Optional: fork from existing agent or template */
+  forkFrom?: string;
+  /** Optional overrides */
+  options?: {
+    agentName?: string;
+    model?: string;
+  };
+}
+
+export interface AnalyzeResult {
+  agentName: string;
+  displayName: string;
+  description: string;
+  domain: string;
+  capabilities: string[];
+  constraints: string[];
+  suggestedTemplate: string;
+  suggestedBuiltinTools: string[];
+  needsCustomTools: boolean;
+  needsKnowledge: boolean;
+  needsGuardrails: boolean;
+  forkSource?: string;
+}
+
+export interface ToolsResult {
+  reusedTools: Array<{ name: string; reason: string }>;
+  newTools: Array<{
+    name: string;
+    type: 'rest-api' | 'database' | 'shell-script';
+    scope: 'shared' | 'private';
+    yaml: string;
+    reason: string;
+  }>;
+  noToolsReason?: string;
+}
+
+export interface KnowledgeResult {
+  knowledgeFiles: Array<{ filename: string; content: string }>;
+  skillFiles: Array<{ filename: string; content: string }>;
+}
+
+export interface ReviewResult {
+  summary: string;
+  files: Array<{ path: string; content: string; action: 'create' | 'overwrite' }>;
+  toolSummary: {
+    reused: string[];
+    newShared: string[];
+    newPrivate: string[];
+  };
+  warnings: string[];
+  score: number;
+}
+
+export interface BuildEvent {
+  stage: BuildStage | 'waiting';
+  status: BuildStatus;
+  result?: unknown;
+  error?: string;
+}
+
+export interface BuildState {
+  buildId: string;
+  request: AgentBuildRequest;
+  status: BuildStatus;
+  currentStage: BuildStage | 'waiting';
+  analyzeResult?: AnalyzeResult;
+  claudeMd?: string;
+  toolsResult?: ToolsResult;
+  configYaml?: string;
+  knowledgeResult?: KnowledgeResult;
+  reviewResult?: ReviewResult;
 }
 
 // ─── Agent Orchestration (P2) ───────────────────────────────────────

@@ -153,6 +153,13 @@ function loadAgentConfig(agentDir: string, dirName: string): AgentConfig | null 
     log.debug('Available agents parsed', { agentDir, count: availableAgents.length });
   }
 
+  // Parse shared_tools section from config.yaml
+  const sharedTools = parseSharedTools(raw);
+  if (sharedTools && sharedTools.length > 0) {
+    config.sharedTools = sharedTools;
+    log.debug('Shared tools parsed', { agentDir, tools: sharedTools });
+  }
+
   log.debug('Parsed agent config', { agentDir, config });
   return config;
 }
@@ -311,6 +318,32 @@ function parseAvailableAgents(rawYaml: string): import('@claw/shared').Available
   }
 
   return agents.length > 0 ? agents : undefined;
+}
+
+function parseSharedTools(rawYaml: string): string[] | undefined {
+  const lines = rawYaml.split('\n');
+  const startIdx = lines.findIndex(l => l.trim() === 'shared_tools:');
+  if (startIdx === -1) return undefined;
+
+  const tools: string[] = [];
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    // Stop at next top-level key
+    if (trimmed && !line.match(/^\s/)) break;
+    if (!trimmed || trimmed.startsWith('#')) continue;
+
+    if (trimmed.startsWith('- ')) {
+      let val = trimmed.slice(2).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (val) tools.push(val);
+    }
+  }
+
+  return tools.length > 0 ? tools : undefined;
 }
 
 function loadOutputSchema(rawYaml: string, configData: any, agentDir: string): OutputSchemaConfig | undefined {

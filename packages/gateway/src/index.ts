@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import { Logger, loadConfig, loadConfigAsync, AwsSecretsManagerProvider } from '@claw/shared';
-import { loadAgents, reloadAgent, ClaudeClient, SessionManager, RedisSessionStore, InMemorySessionStore } from '@claw/runtime';
+import { loadAgents, reloadAgent, ClaudeClient, SessionManager, RedisSessionStore, InMemorySessionStore, AgentBuilder, ToolRegistry } from '@claw/runtime';
 import { FeishuAdapter } from './adapters/feishu';
 import { FeishuWsAdapter } from './adapters/feishu-ws';
 import { SlackAdapter } from './adapters/slack';
@@ -44,8 +44,13 @@ async function main(): Promise<void> {
   const sessionStore = process.env.REDIS_URL
     ? new RedisSessionStore({ url: process.env.REDIS_URL })
     : new InMemorySessionStore();
+  // Initialize tool registry and agent builder
+  const toolsDir = path.resolve(process.cwd(), 'tools');
+  const toolRegistry = new ToolRegistry(toolsDir);
+  const agentBuilder = new AgentBuilder({ agentsDir, toolsDir });
+
   const sessions = new SessionManager(undefined, sessionStore);
-  const claudeClient = new ClaudeClient(agents, sessions, internalToken);
+  const claudeClient = new ClaudeClient(agents, sessions, internalToken, toolRegistry);
 
   // Initialize adapters
   const adapters = new Map<string, PlatformAdapter>();
@@ -119,8 +124,10 @@ async function main(): Promise<void> {
     adminApiKey: config.adminApiKey || undefined,
     jwtSecret: config.jwtSecret || undefined,
     agentsDir,
+    toolsDir,
     onAgentChanged,
     internalToken,
+    agentBuilder,
   };
 
   const server = createServer(serverOpts);

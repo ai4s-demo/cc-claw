@@ -8,6 +8,7 @@ import { loadMcpConfig } from './mcp-loader';
 import { ToolTemplateManager } from './tool-templates';
 import { AgentTemplateManager } from './agent-templates';
 import { MemoryStore } from './memory-store';
+import { ToolRegistry } from './tool-registry';
 
 const log = new Logger('claude-client');
 
@@ -47,13 +48,15 @@ export class ClaudeClient {
   private readonly agentTemplateManager: AgentTemplateManager;
   private readonly memoryStores = new Map<string, MemoryStore>();
   private readonly internalToken: string;
+  private readonly toolRegistry?: ToolRegistry;
 
-  constructor(agents: Map<string, AgentConfig>, sessions: SessionManager, internalToken?: string) {
+  constructor(agents: Map<string, AgentConfig>, sessions: SessionManager, internalToken?: string, toolRegistry?: ToolRegistry) {
     this.agents = agents;
     this.sessions = sessions;
     this.toolTemplateManager = new ToolTemplateManager();
     this.agentTemplateManager = new AgentTemplateManager();
     this.internalToken = internalToken || process.env.CLAW_INTERNAL_TOKEN || '';
+    this.toolRegistry = toolRegistry;
     log.info('ClaudeClient initialized', { agentCount: agents.size });
   }
 
@@ -91,8 +94,9 @@ export class ClaudeClient {
     }
 
     // Deploy tool templates (Level 2 tools from YAML configs)
-    log.info('Deploying tool templates', { agentId, agentDir });
-    this.toolTemplateManager.deployTools(agentDir, agentConfig.workDir);
+    const sharedToolPaths = this.resolveSharedTools(agentConfig);
+    log.info('Deploying tool templates', { agentId, agentDir, sharedToolCount: sharedToolPaths?.size ?? 0 });
+    this.toolTemplateManager.deployTools(agentDir, agentConfig.workDir, sharedToolPaths);
 
     // Deploy agent orchestration tools if available_agents is configured
     if (agentConfig.availableAgents && agentConfig.availableAgents.length > 0) {
@@ -208,7 +212,8 @@ export class ClaudeClient {
     if (agentConfig.mcpConfigPath) {
       loadMcpConfig(agentDir, agentConfig.workDir);
     }
-    this.toolTemplateManager.deployTools(agentDir, agentConfig.workDir);
+    const sharedToolPathsStream = this.resolveSharedTools(agentConfig);
+    this.toolTemplateManager.deployTools(agentDir, agentConfig.workDir, sharedToolPathsStream);
 
     // Deploy agent orchestration tools if available_agents is configured
     if (agentConfig.availableAgents && agentConfig.availableAgents.length > 0) {
@@ -292,6 +297,11 @@ export class ClaudeClient {
   getAgentWorkDir(agentId: string): string {
     const config = this.agents.get(agentId);
     return config?.workDir || '';
+  }
+
+  private resolveSharedTools(config: AgentConfig): Map<string, string> | undefined {
+    if (!config.sharedTools || config.sharedTools.length === 0 || !this.toolRegistry) return undefined;
+    return this.toolRegistry.resolveToolPaths(config.sharedTools);
   }
 
   private resolveAgentDir(config: AgentConfig): string {

@@ -1,8 +1,9 @@
 import * as http from 'http';
 import * as fs from 'fs';
 import * as path from 'path';
-import { Logger, parseSimpleYaml, generateToken, verifyPassword } from '@claw/shared';
+import { Logger, parseSimpleYaml, generateToken, verifyPassword, BuildEvent } from '@claw/shared';
 import { authenticateRequest } from './auth-middleware';
+import { AgentBuilder } from '@claw/runtime';
 
 const log = new Logger('admin-api');
 
@@ -11,6 +12,7 @@ export interface AdminApiOptions {
   adminApiKey?: string;
   jwtSecret?: string;
   onAgentChanged?: (agentId: string) => void;
+  agentBuilder?: AgentBuilder;
 }
 
 interface Route {
@@ -410,6 +412,260 @@ export function buildAdminRoutes(opts: AdminApiOptions): Route[] {
       sendJson(res, 200, { ok: true });
     },
   });
+
+  // --- Tool Registry ---
+
+  if (opts.agentBuilder) {
+    const registry = opts.agentBuilder.getToolRegistry();
+
+    // GET /admin/api/tools
+    routes.push({
+      method: 'GET',
+      pattern: /^\/admin\/api\/tools$/,
+      handler: async (_req, res) => {
+        log.info('List shared tools');
+        const tools = registry.listTools();
+        sendJson(res, 200, tools);
+      },
+    });
+
+    // GET /admin/api/tools/:name
+    routes.push({
+      method: 'GET',
+      pattern: /^\/admin\/api\/tools\/(?<name>[^/]+)$/,
+      handler: async (_req, res, _body, params) => {
+        const name = sanitizeAgentId(params.name);
+        if (!name) { sendJson(res, 400, { error: 'Invalid tool name' }); return; }
+        const meta = registry.getTool(name);
+        if (!meta) { sendJson(res, 404, { error: 'Tool not found' }); return; }
+        const yaml = registry.getToolYaml(name);
+        sendJson(res, 200, { ...meta, yaml });
+      },
+    });
+
+    // POST /admin/api/tools
+    routes.push({
+      method: 'POST',
+      pattern: /^\/admin\/api\/tools$/,
+      handler: async (_req, res, body) => {
+        const payload = body as Record<string, string>;
+        if (!payload.name || !payload.yaml) {
+          sendJson(res, 400, { error: 'name and yaml fields are required' });
+          return;
+        }
+        try {
+          registry.saveTool(payload.name, payload.yaml);
+          sendJson(res, 201, { name: payload.name });
+        } catch (err) {
+          sendJson(res, 400, { error: String(err) });
+        }
+      },
+    });
+
+    // PUT /admin/api/tools/:name
+    routes.push({
+      method: 'PUT',
+      pattern: /^\/admin\/api\/tools\/(?<name>[^/]+)$/,
+      handler: async (_req, res, body, params) => {
+        const name = sanitizeAgentId(params.name);
+        if (!name) { sendJson(res, 400, { error: 'Invalid tool name' }); return; }
+        const payload = body as Record<string, string>;
+        if (!payload.yaml) { sendJson(res, 400, { error: 'yaml field is required' }); return; }
+        registry.saveTool(name, payload.yaml);
+        sendJson(res, 200, { ok: true });
+      },
+    });
+
+    // DELETE /admin/api/tools/:name
+    routes.push({
+      method: 'DELETE',
+      pattern: /^\/admin\/api\/tools\/(?<name>[^/]+)$/,
+      handler: async (_req, res, _body, params) => {
+        const name = sanitizeAgentId(params.name);
+        if (!name) { sendJson(res, 400, { error: 'Invalid tool name' }); return; }
+        const deleted = registry.deleteTool(name);
+        if (!deleted) { sendJson(res, 404, { error: 'Tool not found' }); return; }
+        sendJson(res, 200, { ok: true });
+      },
+    });
+
+    // GET /admin/api/tools/:name/agents
+    routes.push({
+      method: 'GET',
+      pattern: /^\/admin\/api\/tools\/(?<name>[^/]+)\/agents$/,
+      handler: async (_req, res, _body, params) => {
+        const name = sanitizeAgentId(params.name);
+        if (!name) { sendJson(res, 400, { error: 'Invalid tool name' }); return; }
+        const agents = registry.findAgentsUsingTool(name, opts.agentsDir);
+        sendJson(res, 200, { tool: name, agents });
+      },
+    });
+
+    // --- Agent Builder ---
+
+    const builder = opts.agentBuilder;
+    const activeSseStreams = new Map<string, Array<(event: BuildEvent) => void>>();
+
+    // POST /admin/api/agents/generate
+    routes.push({
+      method: 'POST',
+      pattern: /^\/admin\/api\/agents\/generate$/,
+      handler: async (_req, res, body) => {
+        const payload = body as Record<string, unknown>;
+        const description = payload.description as string;
+        if (!description) {
+          sendJson(res, 400, { error: 'description field is required' });
+          return;
+        }
+
+        const request = {
+          description,
+          forkFrom: payload.forkFrom as string | undefined,
+          options: payload.options as { agentName?: string; model?: string } | undefined,
+        };
+
+        // Start build in background, collect events
+        let buildId = '';
+        const events: BuildEvent[] = [];
+
+        (async () => {
+          for await (const event of builder.build(request)) {
+            if (!buildId) {
+              const state = [...(builder as any).builds.entries()].pop();
+              if (state) buildId = state[0];
+            }
+            events.push(event);
+            // Notify any SSE listeners
+            const listeners = activeSseStreams.get(buildId);
+            if (listeners) {
+              for (const cb of listeners) cb(event);
+            }
+          }
+        })().catch(err => {
+          log.error('Build background error', { error: String(err) });
+        });
+
+        // Wait a moment for analyze to start so we have the buildId
+        await new Promise(r => setTimeout(r, 100));
+        const state = [...(builder as any).builds.entries()].pop();
+        buildId = state ? state[0] : `bld_unknown`;
+
+        sendJson(res, 201, {
+          buildId,
+          streamUrl: `/admin/api/agents/generate/${buildId}/stream`,
+        });
+      },
+    });
+
+    // GET /admin/api/agents/generate/:buildId/stream (SSE)
+    routes.push({
+      method: 'GET',
+      pattern: /^\/admin\/api\/agents\/generate\/(?<buildId>[^/]+)\/stream$/,
+      handler: async (_req, res, _body, params) => {
+        const buildId = params.buildId;
+        const state = builder.getBuildState(buildId);
+        if (!state) {
+          sendJson(res, 404, { error: 'Build not found' });
+          return;
+        }
+
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache',
+          'Connection': 'keep-alive',
+          'Access-Control-Allow-Origin': '*',
+        });
+
+        const send = (event: BuildEvent) => {
+          res.write(`event: ${event.stage}\ndata: ${JSON.stringify(event)}\n\n`);
+        };
+
+        // Register listener
+        if (!activeSseStreams.has(buildId)) activeSseStreams.set(buildId, []);
+        activeSseStreams.get(buildId)!.push(send);
+
+        // Keep alive
+        const keepAlive = setInterval(() => {
+          res.write(': keepalive\n\n');
+        }, 15000);
+
+        _req.on('close', () => {
+          clearInterval(keepAlive);
+          const listeners = activeSseStreams.get(buildId);
+          if (listeners) {
+            const idx = listeners.indexOf(send);
+            if (idx >= 0) listeners.splice(idx, 1);
+            if (listeners.length === 0) activeSseStreams.delete(buildId);
+          }
+        });
+      },
+    });
+
+    // GET /admin/api/agents/generate/:buildId
+    routes.push({
+      method: 'GET',
+      pattern: /^\/admin\/api\/agents\/generate\/(?<buildId>[^/]+)$/,
+      handler: async (_req, res, _body, params) => {
+        const state = builder.getBuildState(params.buildId);
+        if (!state) { sendJson(res, 404, { error: 'Build not found' }); return; }
+        sendJson(res, 200, state);
+      },
+    });
+
+    // POST /admin/api/agents/generate/:buildId/confirm
+    routes.push({
+      method: 'POST',
+      pattern: /^\/admin\/api\/agents\/generate\/(?<buildId>[^/]+)\/confirm$/,
+      handler: async (_req, res, _body, params) => {
+        try {
+          const result = await builder.deploy(params.buildId);
+          opts.onAgentChanged?.(result.agentId);
+          sendJson(res, 200, { ...result, status: 'deployed' });
+        } catch (err) {
+          sendJson(res, 400, { error: String(err) });
+        }
+      },
+    });
+
+    // POST /admin/api/agents/generate/:buildId/refine
+    routes.push({
+      method: 'POST',
+      pattern: /^\/admin\/api\/agents\/generate\/(?<buildId>[^/]+)\/refine$/,
+      handler: async (_req, res, body, params) => {
+        const payload = body as Record<string, string>;
+        if (!payload.feedback) {
+          sendJson(res, 400, { error: 'feedback field is required' });
+          return;
+        }
+
+        // Run refine in background
+        (async () => {
+          for await (const event of builder.refine(params.buildId, payload.feedback)) {
+            const listeners = activeSseStreams.get(params.buildId);
+            if (listeners) {
+              for (const cb of listeners) cb(event);
+            }
+          }
+        })().catch(err => {
+          log.error('Refine error', { buildId: params.buildId, error: String(err) });
+        });
+
+        sendJson(res, 200, { status: 'refining' });
+      },
+    });
+
+    // POST /admin/api/agents/generate/:buildId/cancel
+    routes.push({
+      method: 'POST',
+      pattern: /^\/admin\/api\/agents\/generate\/(?<buildId>[^/]+)\/cancel$/,
+      handler: async (_req, res, _body, params) => {
+        const cancelled = builder.cancel(params.buildId);
+        if (!cancelled) { sendJson(res, 404, { error: 'Build not found' }); return; }
+        activeSseStreams.delete(params.buildId);
+        sendJson(res, 200, { status: 'cancelled' });
+      },
+    });
+  }
 
   // --- Auth ---
 

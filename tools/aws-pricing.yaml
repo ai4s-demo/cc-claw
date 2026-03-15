@@ -1,0 +1,21 @@
+name: aws-pricing
+type: rest-api
+description: "Query AWS service pricing for EC2, RDS, S3, and other services"
+tags: [aws, pricing, cost, cloud]
+version: "1.0"
+
+config:
+  baseUrl: https://pricing.us-east-1.amazonaws.com
+  auth:
+    type: none
+  endpoints:
+    - name: get_services
+      method: GET
+      path: /offers/v1.0/aws/index.json
+      params: []
+      description: List all available AWS services and their pricing index URLs
+    - name: get_service_products
+      method: GET
+      path: /products
+      params: [ServiceCode, region]
+      description: Get pricing data for a specific AWS service in a region

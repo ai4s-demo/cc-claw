@@ -33,6 +33,16 @@ export type {
   AvailableAgent,
   SubAgentQueryOptions,
   SubAgentQueryResult,
+  SharedToolMeta,
+  BuildStage,
+  BuildStatus,
+  AgentBuildRequest,
+  AnalyzeResult,
+  ToolsResult,
+  KnowledgeResult,
+  ReviewResult,
+  BuildEvent,
+  BuildState,
 } from './types';
 export { generateToken, verifyToken, hashPassword, verifyPassword } from './auth';
 export type { Role, TokenPayload } from './auth';

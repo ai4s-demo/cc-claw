@@ -63,11 +63,27 @@ agents/{agent-name}/
   knowledge/     # Domain knowledge files (.md) with optional front-matter metadata
   skills/        # Skill instructions (.md)
   scripts/       # Executable scripts (.sh/.py)
+  tools/         # Agent-private tool definitions (.yaml → auto-generated MCP servers)
   mcp.json       # MCP plugin configuration (optional)
   .memory/       # Auto-managed persistent memory (do not edit manually)
     agent-memory.json     # Agent-level shared memory (failures, patterns)
     users/{userId}.json   # Per-user personal memory (preferences, context, stats)
+
+tools/               # Platform shared tools (referenced via shared_tools in config.yaml)
+  aws-pricing.yaml   # Shared tool example
 ```
+
+### Shared Tools (in config.yaml)
+
+Agents can reference platform-level shared tools from the `tools/` directory:
+
+```yaml
+shared_tools:
+  - aws-pricing
+  - github-api
+```
+
+Agent-private tools in `agents/{agent}/tools/` take priority over shared tools with the same name.
 
 ### Knowledge File Front-Matter
 
@@ -128,6 +144,8 @@ ClaudeClaw provides runtime harness capabilities for deployed agents:
 | Guardrails | Output pattern matching (must/must-not contain), violation actions (warn/block/retry) | `message-handler.ts`, `agent-loader.ts` |
 | Cross-session Memory | Agent-level shared memory + per-user personal memory, auto failure recording | `memory-store.ts`, `claude-client.ts` |
 | Feedback Loop | Auto-detect timeouts, circuit breaker, guardrail violations, repeated queries → agent memory | `message-handler.ts`, `claudemd-builder.ts` |
+| Tool Registry | Platform shared tools (`tools/`), agent-private tools, shared_tools config | `tool-registry.ts`, `tool-templates/manager.ts` |
+| Agent Builder | Multi-stage AI-driven agent generation (analyze→design→tools→configure→knowledge→review→deploy) | `agent-builder.ts`, `agent-builder-prompts.ts` |
 
 ### Message Flow (with Harness)
 
@@ -151,3 +169,7 @@ Output → filter secrets → guardrail check → send reply → update user sta
 - Message flow: `packages/gateway/src/message-handler.ts`
 - Platform adapters: `packages/gateway/src/adapters/`
 - Admin API: `packages/gateway/src/admin-api.ts`
+- Tool registry: `packages/runtime/src/tool-registry.ts`
+- Agent builder: `packages/runtime/src/agent-builder.ts`
+- Builder prompts: `packages/runtime/src/agent-builder-prompts.ts`
+- Shared tools: `tools/`
