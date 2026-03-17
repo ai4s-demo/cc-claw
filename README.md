@@ -44,24 +44,43 @@ ClaudeClaw lets you deploy multiple AI agents, each with their own identity, too
 ### Local Development
 
 ```bash
-# Install dependencies
+# 1. Install dependencies
 pnpm install
 
-# Copy and configure environment
+# 2. Copy and configure environment
 cp .env.example .env
-# Edit .env with your Feishu credentials, etc.
+# Edit .env with your credentials (Feishu/Slack/Teams, etc.)
 
-# Create your first agent from a template
-cp -r agents/_templates/ops-assistant agents/my-agent
-
-# Build all packages
+# 3. Build all packages (shared -> runtime -> gateway)
 pnpm build
 
-# Start the server
-pnpm start
+# 4. Start the server (must run from project root so agents/ directory is found)
+node packages/gateway/dist/index.js
 ```
 
-The server starts on port 3978 (configurable via PORT env var).
+The server starts on `http://localhost:3978` (configurable via `PORT` env var).
+
+> **Note:** `pnpm start` runs inside the gateway package directory, which causes `agents/` to not be found. Always start with `node packages/gateway/dist/index.js` from the project root, or use the Feishu WebSocket mode below.
+
+#### Verify it works
+
+```bash
+# Health check
+curl http://localhost:3978/health
+
+# Chat with an agent (no IM adapter needed)
+curl -X POST http://localhost:3978/admin/api/chat \
+  -H "Content-Type: application/json" \
+  -d '{"agentId": "sa-assistant", "message": "hello", "userId": "test"}'
+```
+
+#### Feishu WebSocket Mode (no public URL needed)
+
+For local development with Feishu, use WebSocket mode to avoid ngrok or public endpoints:
+
+```bash
+FEISHU_MODE=ws FEISHU_APP_ID=xxx FEISHU_APP_SECRET=xxx node packages/gateway/dist/index.js
+```
 
 ### With Docker
 
