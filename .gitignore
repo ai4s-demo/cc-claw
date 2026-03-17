@@ -4,5 +4,21 @@ dist/
 *.log
 .DS_Store
 .idea/
+.vscode/
+.kiro/
+
+# Agent runtime data
 agents/*/.work/
+agents/*/.conversations/
+agents/*/.versions/
+agents/*/.memory/
 agents/*/knowledge/_generated/
+
+# Screenshots
+screenshots/
+
+# Generated docs
+aidlc-docs/
+
+# Private
+private/
